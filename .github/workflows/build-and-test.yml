@@ -101,6 +101,15 @@ jobs:
         # `--all-targets` does not run doctests.
         run: cargo test --locked --doc --all-features
 
+      - name: Check that chrono is not an active dependency (.cargo/audit.toml)
+        run: |
+          if cargo tree --locked --all-features -i chrono 2>/dev/null | grep -q '^chrono '; then
+            echo "::error::chrono is in the active dependency tree (RUSTSEC-2026-0543 is ignored only while chrono stays unused):"
+            cargo tree --locked --all-features -i chrono
+            exit 1
+          fi
+          echo "chrono is not an active dependency."
+
       - name: Security audit dependencies (cargo audit)
         if: runner.os == 'Linux'
         uses: rustsec/audit-check@v2.0.0
@@ -149,7 +158,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clangd
 
       - name: Install Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: stable
           cache: false
