@@ -106,15 +106,15 @@ command for that host through it, with SFTP for files: one login per host and se
 guru drives the container engine's command-line program: `podman` by default, or `docker`
 (`[container] engine`). The container must be running.
 
-- **Files in bind mounts** are read and listed through their host paths, which is fast. On
-  Linux, when guru connects, it checks each mounted folder: the folder the container's first
-  process sees must be the same folder as the mount's source on this machine. A mount that
-  fails the check, such as one on another machine (an engine reached over the network, with
-  `DOCKER_HOST` or `podman --remote`), one in a virtual machine (as on macOS), or one that guru
-  is not allowed to look at (a rootful engine run by another user), is handled inside the
-  container like other files. A file mounted on its own (`-v ./settings.toml:/app/settings.toml`)
-  is handled inside the container too, and written in place, after a copy to the backup
-  directory, because it cannot be replaced by renaming another file over it.
+- **Files in bind mounts** are read and listed through their host paths, which is fast. When
+  guru connects, it checks each mounted folder: the folder the container's first process sees
+  must be the same folder as the mount's source on this machine. A mount that fails the check,
+  such as one on another machine (an engine reached over the network, with `DOCKER_HOST` or
+  `podman --remote`), one in a virtual machine, or one that guru is not allowed to look at (a
+  rootful engine run by another user), is handled inside the container like other files. A
+  file mounted on its own (`-v ./settings.toml:/app/settings.toml`) is handled inside the
+  container too, and written in place, after a copy to the backup directory, because it cannot
+  be replaced by renaming another file over it.
 - guru opens files in a verified mount one directory at a time without following symbolic
   links; a path through a link is handled inside the container instead, so a link in the
   mounted folder cannot lead guru to a host file outside it. Writes, new folders, renames,

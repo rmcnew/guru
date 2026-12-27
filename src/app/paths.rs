@@ -2,7 +2,7 @@
 //!
 //! The XDG base directories are resolved from an injected environment lookup, not from the
 //! process environment directly, so that tests never need `std::env::set_var` (which is
-//! `unsafe` in edition 2024). The same XDG rules apply on Linux and macOS.
+//! `unsafe` in edition 2024).
 
 use std::ffi::OsString;
 use std::io;
@@ -61,7 +61,8 @@ pub struct Dirs {
     pub state: PathBuf,
     /// `$XDG_CACHE_HOME/guru`.
     pub cache: PathBuf,
-    /// `$XDG_RUNTIME_DIR/guru`, if the system has a runtime directory (macOS does not).
+    /// `$XDG_RUNTIME_DIR/guru`, if `XDG_RUNTIME_DIR` is set (outside a login session, as in
+    /// some containers and under `su`, it may not be).
     pub runtime: Option<PathBuf>,
 }
 

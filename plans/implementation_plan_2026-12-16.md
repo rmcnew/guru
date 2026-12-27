@@ -2721,7 +2721,7 @@ verification (M8.5).
 | NFR-5 Reliability | M0.2, M1.11, M1.12 |
 | NFR-6 Round trip | M1.11 |
 | NFR-7 Security | M0.3 and M0.7 (sanitizing), M1.11 (safe saves), M1.12 (file modes, ownership locks), M2.10 (quoting), M3.5 (title), M3.8 (live grep), M5.1 (trust, configuration limits), M5.7 (edit confinement), M6.3 (no Git in untrusted projects), M7.1 (name validation), M7.2 (host keys), M7.3 (askpass), M7.4 (container links), M8.3–M8.4 (permissions, confinement), M9.5 (review) |
-| NFR-8 Portability | M0.1 (macOS CI), M9.6 (release targets) |
+| NFR-8 Portability | M0.1 (CI), M9.6 (release targets); Linux only since 2026-12-27 |
 | NFR-9 Terminals | M3.4, M3.6 |
 | NFR-10 Privacy | M0.2 (log contents, file modes), M1.5 and M2.11 (skip-list registers and history), M9.5 (review) |
 | NFR-11 Maintainability | Every phase ([§3.1](#31-definition-of-done)) |
@@ -2812,3 +2812,4 @@ design document (or in `AGENTS.md`, where noted).
 | 2026-12-25 | M8: fixed the code review findings (`code_reviews/m8-ai-agent-pane.md`) and recorded the changes in the M8 notes, with `:Agent restart` of a running agent, which the service refused. |
 | 2026-12-25 | M9 implemented. Recorded Q5 and Q6 as decided (§3.4) and the fuzzing and release jobs (§3.5); added implementation notes and the NFR measurements to M9. The security review is `designs/security_review_2026-12-25.md`. |
 | 2026-12-25 | Renamed the project from `vied` to `guru` throughout, before the 1.0 release (see the design's revision history). |
+| 2026-12-27 | Dropped macOS (design D6 and NFR-8 revised): guru supports Linux only, CI runs on Ubuntu only, and `release.yml` builds the two Linux targets. The macOS mentions in the M0, M1, M6, M7, and M9 entries and in §3.5 and §17 record the work as it was planned and done. |

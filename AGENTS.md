@@ -69,9 +69,9 @@ These rules apply to every change. Each one is explained in more detail later in
 
 ### 2.1 Purpose
 
-`guru` is a modern terminal text editor with `vim` key bindings and grammar, written in async
-Rust. It provides a lean and efficient, mostly `vim`-compatible editing experience, adds
-features `vim` lacks, and changes behavior where the maintainers consider `vim`'s design a
+`guru` is a modern terminal text editor for Linux with `vim` key bindings and grammar, written
+in async Rust. It provides a lean and efficient, mostly `vim`-compatible editing experience,
+adds features `vim` lacks, and changes behavior where the maintainers consider `vim`'s design a
 shortcoming.
 
 ### 2.2 Vim compatibility goals
@@ -544,6 +544,13 @@ contract-guarded public interface. Create them as they are needed, not in advanc
   editor commands, and commands are executed by the engine. Key mappings stay data, not code.
 - **Keep `main.rs` thin.** All logic lives in the library crate so it can be tested and
   documented.
+- **Target Linux only.** guru runs on Linux, on x86-64 and aarch64 (design D6, NFR-8);
+  `src/lib.rs` stops any build for another system with `compile_error!`. Use Linux interfaces
+  (`/proc`, namespaces, `XDG_RUNTIME_DIR`) directly, without `cfg` gates or fallbacks for other
+  systems, but keep handling what varies between Linux machines: an unset `XDG_RUNTIME_DIR`,
+  symbolic links in temporary directories, and case-insensitive file systems. Remote hosts
+  reached over SSH can be any POSIX system, so commands guru runs there stay POSIX
+  (`env/posix.rs`).
 - **Layer rules are enforced.** [`tests/layering.rs`](tests/layering.rs) fails if code under
   `src/core/` uses `tokio`, `ratatui`, `crossterm`, `std::fs`, `std::process`, `std::net`,
   `std::env`, `std::time::Instant`, `std::time::SystemTime`, `crate::ui`, `crate::app`, or a
@@ -1046,14 +1053,14 @@ Notes:
   Podman, and the Dev Containers CLI with
   `cargo test --locked --all-features --test remote -- --ignored`, in the `remote` CI job and
   in the devcontainer.
-- CI also runs on macOS, installs Vim for the differential editing tests, fails if a second
+- CI runs on Ubuntu, installs Vim for the differential editing tests, fails if a second
   copy of `crossterm` appears, and builds in release mode, where it runs
   `cargo test --release --locked --test release_contracts`; that file also checks that the
   release binary holds no contract checks (design D34).
 - The weekly `fuzz` workflow runs the fuzz targets with many cases (see
   [§13](#13-testing)). A version tag (`v*`) starts `release.yml`, which builds the binaries for
-  Linux (x86-64, aarch64) and macOS (aarch64, x86-64) into a draft GitHub release, and
-  `publish.yml`, which publishes the crate; only the maintainer pushes tags.
+  Linux (x86-64, aarch64) into a draft GitHub release, and `publish.yml`, which publishes the
+  crate; only the maintainer pushes tags.
 
 ---
 

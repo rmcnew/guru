@@ -418,7 +418,7 @@ mod tests {
     async fn shell_builtins_and_keywords_are_not_programs() {
         // Review M7 M-3: `command -v` found them, so the wrapper reported a start and then
         // `exec` failed. The lookup gets a `PATH` of its own, because some systems install
-        // regular builtins as programs too, as POSIX allows (macOS has `/usr/bin/cd`).
+        // regular builtins as programs too, as POSIX allows (such as `/usr/bin/cd`).
         use std::os::unix::fs::PermissionsExt;
         let bin = tempfile::tempdir().expect("tempdir");
         let path = bin.path().to_string_lossy().into_owned();
@@ -476,7 +476,7 @@ mod tests {
     async fn the_program_lookup_finds_only_executable_files() {
         use std::os::unix::fs::PermissionsExt;
         // `PATH` is this test's own where it matters, because some systems install regular
-        // builtins as programs too (macOS has `/usr/bin/cd`).
+        // builtins as programs too (such as `/usr/bin/cd`).
         let found = |program: &str, path: Option<&std::path::Path>| {
             let mut command = tokio::process::Command::new("/bin/sh");
             command.args(["-c", FIND_PROGRAM, "sh", program]);

@@ -61,7 +61,7 @@ described here; code sketches in this document are illustrative and follow those
 
 ### 1.2 Product summary
 
-`guru` is a terminal text editor for Linux and macOS, written in async Rust. It offers a
+`guru` is a terminal text editor for Linux, written in async Rust. It offers a
 Vim-compatible editing experience (modes, operator/motion grammar, registers, macros, ex
 commands, windows and tab pages, diff mode) and builds in the tooling that Vim users usually
 assemble from plugins:
@@ -163,7 +163,7 @@ document; they stand unless changed during review. Items still needing a decisio
 | D3 | Regular expressions | `fancy-regex`, Perl-compatible subset only; `^`/`$` match at every line; `crlf(false)` on buffer text (D32); fancy-regex replacement syntax | Decided |
 | D4 | Error types | `thiserror` | Decided |
 | D5 | Module contracts | `contracts` crate (Design by Contract) | Decided |
-| D6 | Platforms | Linux and macOS | Decided |
+| D6 | Platforms | Linux only (macOS dropped on 2026-12-27); remote hosts can be any POSIX system | Decided |
 | D7 | Text buffer | `ropey` 1.6 rope | Decided |
 | D8 | Syntax highlighting | tree-sitter | Decided |
 | D9 | Process model | Single process; the core stays UI-independent | Decided |
@@ -260,7 +260,7 @@ document; they stand unless changed during review. Items still needing a decisio
 | NFR-5 | Reliability | No loss of committed edits on panic, SIGTERM, SIGHUP, terminal loss, or network loss. On SIGKILL, at most the edits of the last few milliseconds not yet handed to the journal writer; on power loss or an OS crash, at most the edits since the last journal `fsync` (default 1 second). |
 | NFR-6 | Round trip | Opening and saving an unmodified file produces byte-identical output (subject to `fixendofline`, which the `binary` option turns off; see [§5.6](#56-loading-and-saving-files)). |
 | NFR-7 | Security | See [§21](#21-security-model). |
-| NFR-8 | Portability | Linux (x86-64, aarch64) and macOS (aarch64, x86-64) hosts; POSIX remote hosts. |
+| NFR-8 | Portability | Linux (x86-64, aarch64) hosts; POSIX remote hosts. |
 | NFR-9 | Terminals | Works in any terminal with 16 colors; uses true color, Kitty keyboard protocol, and focus events when available. |
 | NFR-10 | Privacy | No telemetry. Network access only to hosts the user opens and services the user configures (agents, language servers). |
 | NFR-11 | Maintainability | All checks in `AGENTS.md` §15 pass; modules are independently testable. |
@@ -813,8 +813,8 @@ buffer's first change, not when the file is opened.
   reboot, so secrets edited in `/tmp` or `/dev/shm` never reach persistent storage. The file
   service checks each file it reads or writes against the skip list (as given and in canonical
   form) and tells the core before the result, so the core knows before any of the file's text
-  is journaled. Where no runtime directory exists (macOS), recovery is off for those paths, and
-  a message says so once.
+  is journaled. Where no runtime directory exists (`XDG_RUNTIME_DIR` is unset), recovery is
+  off for those paths, and a message says so once.
 - **Ownership:** the instance that edits a buffer holds an advisory lock (`flock`) on the `lock`
   file of its recovery directory. The kernel releases it when the process dies, even by
   SIGKILL, so a reused process ID never makes abandoned data look owned (G8). A lock taken on a
@@ -1033,7 +1033,7 @@ character, and every such case is covered by Vim differential tests
 
 Each register stores text plus a type (characterwise, linewise, blockwise with width).
 
-**Clipboard** (D23): `+` and `*` use `arboard` (X11, Wayland, macOS). When guru runs inside an
+**Clipboard** (D23): `+` and `*` use `arboard` (X11, Wayland). When guru runs inside an
 SSH session (detected through `SSH_TTY`) or no clipboard is reachable, writes to `+`/`*` use
 the OSC 52 terminal escape sequence, so the text lands on the user's local clipboard; reads fall
 back to the last text written.
@@ -1620,7 +1620,7 @@ connections at exit.
 | Attaching | `:Container attach` lists running containers (devcontainers are recognized by the labels the CLI sets, such as `devcontainer.local_folder`) and opens a tab inside the chosen one. |
 | Engine | The `podman` CLI by default (D39); `docker` configurable. Using the CLI respects the user's engine configuration (Podman connections, Docker contexts). |
 | Processes | `podman exec -i [-u <user>] <container>` with the POSIX wrapper of §10.3 when the container has a shell; `podman exec -i [-u <user>] [-w <dir>] [-e K=V] <container> <argv...>` without one (the same with `docker`). The user is the devcontainer's `remoteUser` (from the `devcontainer.metadata` label), else the container's. `:!` and `:shell` use `exec -it`. |
-| Files | Inside a bind mount (from `podman inspect`), guru reads through the host path, which is fast. On Linux, each mount is verified when guru connects: the directory at the destination in `/proc/<pid>/root` of the container's first process must be the mount's source here (the same device and inode), and that process must be in another mount namespace. Unverified mounts (remote engines, engines in a virtual machine as on macOS, a rootful engine that the user may not inspect, and files mounted on their own) go through the container, which writes a file that is itself a mount point in place. The host path is opened one component at a time from the mount's source with `openat` and `O_NOFOLLOW` (through `rustix`, G22); a path with a link anywhere goes through the container instead. It writes, makes directories, renames, and removes through the host path only when the container's user maps (through the container's user namespace) to the current user and the file's host owner is the current user; a replaced file keeps its group. Otherwise (for example with a `remoteUser` whose ID differs) it writes inside the container as the remote user, so ownership and permissions stay correct. Paths outside bind mounts use `exec` with POSIX tools (see below), passing paths as positional parameters (for example `sh -c 'cat > "$1"' sh <path>`), never interpolated into script text. |
+| Files | Inside a bind mount (from `podman inspect`), guru reads through the host path, which is fast. Each mount is verified when guru connects: the directory at the destination in `/proc/<pid>/root` of the container's first process must be the mount's source here (the same device and inode), and that process must be in another mount namespace. Unverified mounts (remote engines, engines in a virtual machine, a rootful engine that the user may not inspect, and files mounted on their own) go through the container, which writes a file that is itself a mount point in place. The host path is opened one component at a time from the mount's source with `openat` and `O_NOFOLLOW` (through `rustix`, G22); a path with a link anywhere goes through the container instead. It writes, makes directories, renames, and removes through the host path only when the container's user maps (through the container's user namespace) to the current user and the file's host owner is the current user; a replaced file keeps its group. Otherwise (for example with a `remoteUser` whose ID differs) it writes inside the container as the remote user, so ownership and permissions stay correct. Paths outside bind mounts use `exec` with POSIX tools (see below), passing paths as positional parameters (for example `sh -c 'cat > "$1"' sh <path>`), never interpolated into script text. |
 | Path translation | Paths inside the container are the canonical paths for language servers, Git, and agents; host paths are used only for local I/O shortcuts. |
 
 **Container requirements.** Bind-mounted paths need nothing in the container beyond what the
@@ -2212,15 +2212,15 @@ sequenceDiagram
 | Priority (low to high) | Source |
 |------------------------|--------|
 | 1 | Built-in defaults |
-| 2 | User configuration: `$XDG_CONFIG_HOME/guru/config.toml` (default `~/.config/guru/config.toml` on Linux and macOS) |
+| 2 | User configuration: `$XDG_CONFIG_HOME/guru/config.toml` (default `~/.config/guru/config.toml`) |
 | 3 | Project configuration: `.guru/config.toml` in the project root, only when the project is trusted |
 | 4 | Command-line options |
 | 5 | Runtime changes with `:set` and `:map` |
 
-Base directories follow the XDG Base Directory rules on both Linux and macOS
-(`$XDG_CONFIG_HOME`, `$XDG_STATE_HOME`, `$XDG_CACHE_HOME`, and `$XDG_RUNTIME_DIR`, with the
-standard defaults under `$HOME`). guru resolves them itself from an injected environment
-lookup, so that tests can supply the environment.
+Base directories follow the XDG Base Directory rules (`$XDG_CONFIG_HOME`, `$XDG_STATE_HOME`,
+`$XDG_CACHE_HOME`, and `$XDG_RUNTIME_DIR`, with the standard defaults under `$HOME`). guru
+resolves them itself from an injected environment lookup, so that tests can supply the
+environment.
 
 **Project trust** (D29). Language servers can run project code when they start (for example,
 rust-analyzer runs build scripts and procedural macros), and a project configuration can set
@@ -2802,3 +2802,4 @@ max_file_size_mib = 4096   # default: 1024
 | 2026-12-25 | M8 review. Agents' requests are served only during a turn, at most 256 wait for the user, and the command queue keeps room for answers; permissions allow writes for edit calls and one command for execute calls; `session/load`'s replay is not shown again ([§16.3](#163-protocol-usage)); links to nothing count as outside the project, failed saves stay the agent's, new files get their directories, and clean starts are formatted ([§16.5](#165-reviewing-agent-changes)); environment values stay off command lines ([§16.2](#162-where-agents-run)). |
 | 2026-12-25 | M9 implementation. Resolved Q5 (versioned JSON) and Q6 (`undofile` on); recorded the undo file format, when undo files are written and read, their validation, and wall-clock undo times ([§5.4](#54-undo-tree)); the registers, marks, and lists in the state file, with their limits, times, and restoring ([§18](#18-persistent-state)). The M9.5 review of the security model is `designs/security_review_2026-12-25.md`. |
 | 2026-12-25 | Renamed the project from `vied` to `guru`: the crate and its binary, the configuration, state, cache, and runtime directories (`$XDG_CONFIG_HOME/guru` and the others), a project's `.guru/` directory, the environment variables (`GURU_LOG`, `GURU_ASKPASS_SOCKET`, `GURU_ASKPASS_TOKEN`), and the undo files' magic number (`GURUUNDO`). Nothing was released under the old name, so nothing reads the old directories. |
+| 2026-12-27 | Revised D6 and NFR-8: guru supports Linux only (x86-64 and aarch64), and macOS is dropped; remote hosts can still be any POSIX system. The crate stops a build for another system with `compile_error!`; CI runs on Ubuntu only, and the release workflow builds the two Linux targets. Container bind mounts are always verified (no fallback for engines in a virtual machine, [§10.4](#104-devcontainer-environment)), the clipboard uses `arboard`'s X11 and Wayland selections ([§6.5](#65-registers-and-clipboard)), and the SSH control socket limit follows Linux's 108-byte socket paths ([§10.3](#103-ssh-environment)). |

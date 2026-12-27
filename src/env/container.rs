@@ -315,7 +315,6 @@ pub(super) fn parse_inspect(json: &str) -> Result<Inspected, String> {
 /// Keeps the bind mounts whose host paths are what the container sees, and decides whether
 /// writes may go through them (review M7 H-1). `uid` is the container user's id, if the
 /// container told it; `own` is the user guru runs as.
-#[cfg(target_os = "linux")]
 fn verify_mounts(mut inspected: Inspected, uid: Option<u32>, own: u32) -> Inspected {
     let Some(pid) = inspected
         .pid
@@ -337,15 +336,6 @@ fn verify_mounts(mut inspected: Inspected, uid: Option<u32>, own: u32) -> Inspec
             .or_else(|| hostpath::container_user_id(pid, user))
     });
     inspected.host_writes = uid.and_then(|uid| hostpath::host_uid(pid, uid)) == Some(own);
-    inspected
-}
-
-/// Elsewhere, an engine runs its containers in a virtual machine, whose paths are not this
-/// machine's: every file is handled inside the container.
-#[cfg(not(target_os = "linux"))]
-fn verify_mounts(mut inspected: Inspected, _uid: Option<u32>, _own: u32) -> Inspected {
-    inspected.mounts.clear();
-    inspected.host_writes = false;
     inspected
 }
 
@@ -2116,8 +2106,8 @@ esac
         // `/etc/hosts`) cannot be renamed over, so the container writes it in place.
         use std::os::unix::fs::MetadataExt;
         let dir = tempfile::tempdir().expect("a temporary directory");
-        // The mount's destination is the canonical path the write resolves to: on macOS the
-        // temporary directory is under `/var`, a link to `/private/var`.
+        // The mount's destination is the canonical path the write resolves to, in case the
+        // temporary directory is reached through a symbolic link.
         let root = dir.path().canonicalize().expect("canonical");
         let mounted = root.join("settings");
         let backups = root.join("backups");
