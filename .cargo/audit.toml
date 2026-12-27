@@ -1,0 +1,11 @@
+# cargo-audit configuration.
+#
+# RUSTSEC-2026-0543 (`chrono` unmaintained): `chrono` is never compiled or linked into guru.
+# It appears in `Cargo.lock` only because `agent-client-protocol-schema` depends on
+# `serde_with`, whose `alloc`/`std` features reference `chrono` via weak optional dependency
+# syntax (`chrono_0_4?/std`, disabled). CI and `git-hooks/pre-commit` verify that
+# `cargo tree --locked --all-features -i chrono` stays empty so any active use fails the build.
+[advisories]
+ignore = [
+    "RUSTSEC-2026-0543",
+]
