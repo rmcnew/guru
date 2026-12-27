@@ -37,7 +37,7 @@ buffers with their unsaved changes, and writes files and runs commands only when
 each turn's changes are saved, can be reviewed in diff mode, and can be rejected
 (`:help agent`). `:help` documents every command, option, key, and configuration key; the
 remaining planned features (hex editing) are described in the
-[implementation plan](plans/implementation_plan_2026-12-16.md).
+[implementation plan](plans/completed/implementation_plan_2026-12-16.md).
 
 ## Usage
 

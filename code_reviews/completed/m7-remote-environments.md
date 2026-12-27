@@ -2,8 +2,8 @@
 
 - **Commit Reviewed:** `9680fed5979c980b9adc286242ec8b2f7de273a57271d32133064a0f2467ff4f` (`M7 'Remote environments' implementation`) on branch `m7-remote-environments` (68 files changed: +10,312 / −249 lines)
 - **Reference Specifications:**
-  - [implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/implementation_plan_2026-12-16.md) (§12 Phases M7.0–M7.6, Spike S6, §3.3 B7, §3.4 & §17 `Q1`/`Q3`/`D12`/`D13`/`D39`/`A8`/`G22`/`G23`/`G24`/`G28`)
-  - [initial_design_2026-12-13.md](file:///workspaces/guru/designs/initial_design_2026-12-13.md) (§7.6, §8.3, §8.5, §10.1–§10.5, §17–§21, §24.2)
+  - [implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/completed/implementation_plan_2026-12-16.md) (§12 Phases M7.0–M7.6, Spike S6, §3.3 B7, §3.4 & §17 `Q1`/`Q3`/`D12`/`D13`/`D39`/`A8`/`G22`/`G23`/`G24`/`G28`)
+  - [initial_design_2026-12-13.md](file:///workspaces/guru/designs/completed/initial_design_2026-12-13.md) (§7.6, §8.3, §8.5, §10.1–§10.5, §17–§21, §24.2)
   - [AGENTS.md](file:///workspaces/guru/AGENTS.md) and [rust-instructions.md](file:///workspaces/guru/rust-instructions.md)
 
 ---
@@ -56,7 +56,7 @@ Line-by-line review of all 68 changed and added files uncovered **1 Critical**, 
 > 1. `tests/env_conformance.rs::local_read_only_follows_the_users_write_access` ([env_conformance.rs](file:///workspaces/guru/tests/env_conformance.rs#L153)) failed (`left: true, right: false`) in the review sandbox because `/etc/hosts` is bind-mounted read-only (`EROFS`) while running as `uid 0`. All 7 other `env_conformance` tests pass, and `env_conformance.rs` was not modified in M7.
 > 2. Plain `cargo audit` cannot acquire `/root/.cargo/advisory-db.lock` on the read-only `/root/.cargo` mount; running `cargo audit --no-fetch --stale` against a temporary `/tmp` copy of `/root/.cargo/advisory-db` (1,691 advisories) scanned all 379 dependencies in `Cargo.lock` and reported **0 vulnerabilities**.
 
-### 2.2 Milestone M7 Phase Coverage ([implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/implementation_plan_2026-12-16.md) §12)
+### 2.2 Milestone M7 Phase Coverage ([implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/completed/implementation_plan_2026-12-16.md) §12)
 
 | Phase | Scope | Status & Review Assessment |
 |-------|-------|----------------------------|

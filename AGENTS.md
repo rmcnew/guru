@@ -103,7 +103,8 @@ shortcoming.
 Milestones M0 (foundations), M1 (core editing), M2 (ex
 commands and layout), M3 (presentation and navigation), M4 (quickfix and jobs), M5 (language
 server protocol), M6 (Git and diff mode), M7 (remote environments), M8 (AI agent pane), and M9
-(persistence and 1.0) of the [implementation plan](plans/implementation_plan_2026-12-16.md) are
+(persistence and 1.0) of the
+[implementation plan](plans/completed/implementation_plan_2026-12-16.md) are
 done, and the crate's version is 1.0.0: the library and a
 thin binary; the environment abstraction, file loading, and configuration; the terminal UI and
 the event loop; an editor with Vim's modes, operator/motion grammar, registers (with the system
@@ -124,8 +125,8 @@ environment, with permissions, confined paths, commands, and reviewable, rejecta
 (`:Agent`); and persistent undo (undo files checked against the file's hash) and the
 registers, marks, jump and change lists, and last positions kept in the state file, with a
 security review of the whole design
-([`designs/security_review_2026-12-25.md`](designs/security_review_2026-12-25.md)). Of the
-features above beyond Vim's core, the file browser, the fuzzy finder, LSP
+([`designs/completed/security_review_2026-12-25.md`](designs/completed/security_review_2026-12-25.md)).
+Of the features above beyond Vim's core, the file browser, the fuzzy finder, LSP
 support, Git integration, devcontainer support, remote editing over SSH, and the AI agent pane
 are implemented; the others are planned. The core technology stack is decided (see
 [§8.3](#83-core-technology-stack)); the remaining crates are added to `Cargo.toml` when the
@@ -157,10 +158,10 @@ Consequences for agents:
 | [`benches/`](benches/) | Benchmarks (`divan`): the performance baseline in [`benches/baseline.rs`](benches/baseline.rs). |
 | [`.devcontainer/`](.devcontainer/) | Development container: its definition (`devcontainer.json`), image (`Containerfile`), and configuration for Podman inside it (`containers.conf`). |
 | [`git-hooks/`](git-hooks/) | Version-controlled git hooks and the script that installs them. |
-| [`designs/`](designs/) | Design documents, named `<topic>_<YYYY-MM-DD>.md`. The current architecture is in [`initial_design_2026-12-13.md`](designs/initial_design_2026-12-13.md); the 1.0 security review, which ties each threat to its tests, is [`security_review_2026-12-25.md`](designs/security_review_2026-12-25.md). |
+| [`designs/`](designs/) | Design documents, named `<topic>_<YYYY-MM-DD>.md`. Those for finished work are kept in [`designs/completed/`](designs/completed/), among them the current architecture, [`initial_design_2026-12-13.md`](designs/completed/initial_design_2026-12-13.md), and the 1.0 security review, which ties each threat to its tests, [`security_review_2026-12-25.md`](designs/completed/security_review_2026-12-25.md). |
 | [`.github/workflows/`](.github/workflows/) | CI (`build-and-test.yml`), the weekly fuzzing job (`fuzz.yml`), the release binaries built from a version tag into a draft GitHub release (`release.yml`), and publishing to crates.io (`publish.yml`). |
-| [`code_reviews/`](code_reviews/) | Code reviews of milestone branches, named `<branch>.md`, with their findings. |
-| [`plans/`](plans/) | Implementation plans, named `<topic>_<YYYY-MM-DD>.md`. The current plan is [`implementation_plan_2026-12-16.md`](plans/implementation_plan_2026-12-16.md). |
+| [`code_reviews/`](code_reviews/) | Code reviews of milestone branches, named `<branch>.md`, with their findings. Finished reviews are kept in [`code_reviews/completed/`](code_reviews/completed/). |
+| [`plans/`](plans/) | Implementation plans, named `<topic>_<YYYY-MM-DD>.md`. Finished plans are kept in [`plans/completed/`](plans/completed/), among them the 1.0 plan, [`implementation_plan_2026-12-16.md`](plans/completed/implementation_plan_2026-12-16.md). |
 | [`SECURITY.md`](SECURITY.md) | Vulnerability reporting policy. |
 | [`CODEOWNERS`](CODEOWNERS) | Required reviewers for all paths. |
 | [`LICENSE`](LICENSE) | GNU Affero General Public License v3.0 (AGPL-3.0). |
@@ -579,7 +580,7 @@ them without a strong reason.
 | AI agents | [`agent-client-protocol-schema`](https://docs.rs/agent-client-protocol-schema) (1.26.x) | `guru` is an ACP client only, on stable protocol v1. Built with `default-features = false` (no `schemars`). The schema crate gives the protocol's types; guru carries them over its own JSON-RPC code (`crate::lsp::jsonrpc`, one message per line, `crate::acp::transport`) with a size limit on every message and bounded queues, because the SDK (`agent-client-protocol`) has neither (D14). It turns on `serde_json`'s `preserve_order` for the whole build, so JSON keys keep the order they were written in. Agents run in the project's environment, with the project root as working directory. Design: §16 |
 
 "Design" refers to the sections of
-[`designs/initial_design_2026-12-13.md`](designs/initial_design_2026-12-13.md).
+[`designs/completed/initial_design_2026-12-13.md`](designs/completed/initial_design_2026-12-13.md).
 
 Licenses: MIT or MIT/Apache-2.0 for most crates, Apache-2.0 for `agent-client-protocol-schema`,
 MPL-2.0 for `contracts`, and the WTFPL for `tree-sitter-gitcommit`; all are compatible with

@@ -5,13 +5,13 @@
   code review fixes into `main`; the working tree was clean)
 - **Scope:** the whole crate (210 source files, about 103,000 lines of production code and
   52,000 of tests), the workflows, and the packaging, checked against
-  - [implementation_plan_2026-12-16.md](../plans/implementation_plan_2026-12-16.md): the
+  - [implementation_plan_2026-12-16.md](../../plans/completed/implementation_plan_2026-12-16.md): the
     milestones, exit criteria, and release gates;
-  - [initial_design_2026-12-13.md](../designs/initial_design_2026-12-13.md): the decisions,
+  - [initial_design_2026-12-13.md](../../designs/completed/initial_design_2026-12-13.md): the decisions,
     the open questions, and the security model (§21);
-  - [security_review_2026-12-25.md](../designs/security_review_2026-12-25.md): every threat
+  - [security_review_2026-12-25.md](../../designs/completed/security_review_2026-12-25.md): every threat
     and resolution, and the tests it cites;
-  - [AGENTS.md](../AGENTS.md) and [rust-instructions.md](../rust-instructions.md).
+  - [AGENTS.md](../../AGENTS.md) and [rust-instructions.md](../../rust-instructions.md).
 
 ## 1. Summary
 
@@ -108,9 +108,9 @@ for the two helpers in `env/mod.rs`).
 ### H-1: Saving gives a file owned by someone else to the user who saves it
 
 - **Where:**
-  - [src/env/local_write.rs](../src/env/local_write.rs): `write` chooses the method at line
+  - [src/env/local_write.rs](../../src/env/local_write.rs): `write` chooses the method at line
     340, and `replace` (line 368) ignores the result of `fchown` (line 403);
-  - [src/env/ssh.rs](../src/env/ssh.rs): `write` chooses the method at line 810, and
+  - [src/env/ssh.rs](../../src/env/ssh.rs): `write` chooses the method at line 810, and
     `replace` (line 841) never compares owners.
 - **What happens.** A file is written in place only if it has several hard links or its
   directory is not writable. Otherwise a temporary file is renamed over it. When the file
@@ -136,7 +136,7 @@ for the two helpers in `env/mod.rs`).
   group (and the directory is not set-group-ID), the group's members also lose write access.
   The original owner can no longer change the file's mode. This contradicts the design
   (§5.6 "Saving", step 3: "Vim's `backupcopy=auto` behavior") and AGENTS.md §11 ("preserve
-  file permissions"). The help ([editing.md, `safe-write`](../runtime/doc/editing.md)) and
+  file permissions"). The help ([editing.md, `safe-write`](../../runtime/doc/editing.md)) and
   the README say the file "keeps its permissions". The container environment already gets
   this right: it writes through the host path only when the host owner is the current user,
   and otherwise inside the container.
@@ -156,8 +156,8 @@ for the two helpers in `env/mod.rs`).
 
 ### M-1: A panic on a background thread gives the terminal back while the editor keeps running
 
-- **Where:** [src/app/crash.rs](../src/app/crash.rs) (`install`, line 111) and
-  [src/ui/terminal.rs](../src/ui/terminal.rs) (`enter`, line 30, where `ratatui::try_init`
+- **Where:** [src/app/crash.rs](../../src/app/crash.rs) (`install`, line 111) and
+  [src/ui/terminal.rs](../../src/ui/terminal.rs) (`enter`, line 30, where `ratatui::try_init`
   adds ratatui's hook). `Cargo.toml` sets no panic strategy, so release builds unwind.
 - **What happens.** The panic hook is process-wide. A panic in any thread runs ratatui's hook,
   which leaves raw mode and the alternate screen, and then guru's, which writes final
@@ -183,8 +183,8 @@ for the two helpers in `env/mod.rs`).
 
 ### M-2: The release and publish jobs run third-party actions by mutable tag
 
-- **Where:** [.github/workflows/publish.yml](../.github/workflows/publish.yml) (lines 30 and
-  34) and [.github/workflows/release.yml](../.github/workflows/release.yml) (lines 50 and
+- **Where:** [.github/workflows/publish.yml](../../.github/workflows/publish.yml) (lines 30 and
+  34) and [.github/workflows/release.yml](../../.github/workflows/release.yml) (lines 50 and
   55).
 - **What happens.** The `publish` job has `id-token: write` and gets a crates.io token from
   `rust-lang/crates-io-auth-action@v1`. In the same job it runs `dtolnay/rust-toolchain@stable`,
@@ -215,7 +215,7 @@ for the two helpers in `env/mod.rs`).
 
 ### L-1: The file watch of language servers queues events without a bound
 
-- **Where:** [src/lsp/watch.rs](../src/lsp/watch.rs), line 198.
+- **Where:** [src/lsp/watch.rs](../../src/lsp/watch.rs), line 198.
 - **What happens.** The watcher's handler sends every event path to an unbounded channel
   before the patterns are applied. The batching task filters them afterwards. Heavy file
   churn in a watched project (a dependency install, a build writing into a watched directory)
@@ -228,7 +228,7 @@ for the two helpers in `env/mod.rs`).
 
 ### L-2: Private log files are opened by name after a check
 
-- **Where:** [src/app/paths.rs](../src/app/paths.rs), `open_private_file` (line 236).
+- **Where:** [src/app/paths.rs](../../src/app/paths.rs), `open_private_file` (line 236).
 - **What happens.** It checks `symlink_metadata` and then opens the path with `create` and
   `append`, without `O_NOFOLLOW` or `O_NONBLOCK`. Between the check and the open, a link or
   FIFO put in its place would be followed or waited on. The identity check after the open
@@ -242,7 +242,7 @@ for the two helpers in `env/mod.rs`).
 
 ### L-3: The approved copy of a project configuration is rewritten in place
 
-- **Where:** [src/app/dispatch.rs](../src/app/dispatch.rs), `keep_approved_copy` (lines
+- **Where:** [src/app/dispatch.rs](../../src/app/dispatch.rs), `keep_approved_copy` (lines
   42–78).
 - **What happens.** The approved copy is truncated (`set_len(0)`) and then written, and a
   failure is only logged. A crash or a full disk leaves a short or empty copy. The trust
@@ -253,7 +253,7 @@ for the two helpers in `env/mod.rs`).
 
 ### L-4: The security review and the design lag the code
 
-- [security_review_2026-12-25.md](../designs/security_review_2026-12-25.md) §6 lists F1–F3
+- [security_review_2026-12-25.md](../../designs/completed/security_review_2026-12-25.md) §6 lists F1–F3
   only. The M9 code review then found and fixed more problems at the same trust boundary:
   - change numbers that could run out and loop in a crafted undo file;
   - a validation that accepted redos and inverses not giving back their text;
@@ -271,7 +271,7 @@ for the two helpers in `env/mod.rs`).
   - `persist/state.rs::with_registers_off_the_kept_registers_are_removed`.
 
   Add them as F4 onwards, and to the rows of §1 and §3 they belong to.
-- [initial_design_2026-12-13.md](../designs/initial_design_2026-12-13.md) lines 187–196:
+- [initial_design_2026-12-13.md](../../designs/completed/initial_design_2026-12-13.md) lines 187–196:
   D27 (option defaults), D28 (guru-specific commands), D35 (effect dispatch), and D36 (search
   execution) are built as described but still say "Proposed".
 - Until H-1 is fixed, the help and the README claim more about saving than the code does.

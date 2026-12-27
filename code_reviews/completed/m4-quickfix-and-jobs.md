@@ -2,8 +2,8 @@
 
 - **Changes Reviewed:** Working-tree implementation of M4 (`Quickfix and jobs`) on branch `m4-quickfix-and-jobs` atop base commit `3a3cc67e6de58fe7417466f0fbdea8b3d76db64de1273441cecc6160f7ffcdef` (44 modified files + 7 new files = 51 files)
 - **Reference Specifications:**
-  - [implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/implementation_plan_2026-12-16.md) (§8 Phases M4.1–M4.3, §17 D30/G6/G7/G28)
-  - [initial_design_2026-12-13.md](file:///workspaces/guru/designs/initial_design_2026-12-13.md) (§7.2, §7.5–§7.6, §10.5, §14.2, §15, §17.2)
+  - [implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/completed/implementation_plan_2026-12-16.md) (§8 Phases M4.1–M4.3, §17 D30/G6/G7/G28)
+  - [initial_design_2026-12-13.md](file:///workspaces/guru/designs/completed/initial_design_2026-12-13.md) (§7.2, §7.5–§7.6, §10.5, §14.2, §15, §17.2)
   - [AGENTS.md](file:///workspaces/guru/AGENTS.md) and [rust-instructions.md](file:///workspaces/guru/rust-instructions.md)
 
 ---
@@ -52,7 +52,7 @@ Line-by-line review of all 51 changed and added files uncovered **1 Critical**, 
 > 1. `tests/env_conformance.rs::local_read_only_follows_the_users_write_access` ([env_conformance.rs](file:///workspaces/guru/tests/env_conformance.rs#L153)) failed (`left: true, right: false`) because the review sandbox runs as `uid 0` while bind-mounting `/etc/hosts` read-only (`EROFS`), whereas the M0 test expects `root` to have `W_OK` write permission on `/etc/hosts`. All 7 other `env_conformance` tests pass, and `env_conformance.rs` was not modified in M4.
 > 2. Plain `cargo audit` cannot acquire `/root/.cargo/advisory-db.lock` in the read-only/no-network sandbox; running `cargo audit --no-fetch --stale` against a `/tmp` copy of `/root/.cargo/advisory-db` (1,683 advisories) scanned all 337 crate dependencies in `Cargo.lock` and reported **0 vulnerabilities**.
 
-### 2.2 Milestone M4 Phase Coverage ([implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/implementation_plan_2026-12-16.md) §8)
+### 2.2 Milestone M4 Phase Coverage ([implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/completed/implementation_plan_2026-12-16.md) §8)
 
 | Phase | Scope | Status & Review Assessment |
 |-------|-------|----------------------------|
