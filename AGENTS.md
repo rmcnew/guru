@@ -148,6 +148,7 @@ Consequences for agents:
 | [`AGENTS.md`](AGENTS.md) | This guide. |
 | [`rust-instructions.md`](rust-instructions.md) | Mandatory Rust coding conventions. |
 | [`Cargo.toml`](Cargo.toml) / [`Cargo.lock`](Cargo.lock) | Crate manifest and locked dependency graph (edition 2024). `Cargo.lock` is committed. |
+| [`.cargo/audit.toml`](.cargo/audit.toml) | `cargo audit` configuration (ignores `RUSTSEC-2026-0543` for unused optional `chrono`, guarded in CI and `git-hooks/pre-commit`). |
 | [`clippy.toml`](clippy.toml) | Clippy configuration (allows `.unwrap()` / `.expect()` in tests while banning them in production code). |
 | [`src/`](src/) | The library ([`src/lib.rs`](src/lib.rs), one module per subsystem) and the thin binary ([`src/main.rs`](src/main.rs)). Rendering snapshots live in [`src/ui/snapshots/`](src/ui/snapshots/). |
 | [`runtime/`](runtime/) | Files built into the binary: the help pages in [`runtime/doc/`](runtime/doc/), Markdown with `{#tag}` targets, which `:help` shows, and the built-in themes in [`runtime/themes/`](runtime/themes/). |

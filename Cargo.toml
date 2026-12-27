@@ -11,6 +11,7 @@ keywords = ["editor", "vim", "terminal", "text-editor", "tui"]
 categories = ["text-editors", "command-line-utilities"]
 # Development files stay out of the published crate (review M9 L-3).
 exclude = [
+    ".cargo/",
     ".devcontainer/",
     ".github/",
     "code_reviews/",
@@ -19,7 +20,7 @@ exclude = [
     "plans/",
     "proptest-regressions/",
 ]
-documentation = "https://docs.rs/guru"  # uncomment after initial publishing to crates.io
+documentation = "https://docs.rs/guru"
 rust-version = "1.97.1"
 
 [dependencies]

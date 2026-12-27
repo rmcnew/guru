@@ -93,6 +93,13 @@ then
     exit 1
 fi
 
+# ensure chrono stays an unused optional dependency (.cargo/audit.toml ignores RUSTSEC-2026-0543)
+if cargo tree --locked --all-features -i chrono 2>/dev/null | grep -q '^chrono '
+then
+    echo "chrono is in the active dependency tree (RUSTSEC-2026-0543 is ignored only while chrono stays unused). Run 'cargo tree --locked --all-features -i chrono' for more information."
+    exit 1
+fi
+
 # security audit dependencies (cargo audit)
 if ! cargo audit
 then
