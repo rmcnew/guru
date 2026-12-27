@@ -9,12 +9,11 @@
 //! resolve as the container sees them. The calls block; callers run them with
 //! `spawn_blocking`.
 //!
-//! A mount's host path is used only once it is verified (review M7 H-1, Linux only): the
-//! container's process runs on this kernel, in a mount namespace of its own, and the mount's
-//! destination there is the very directory its source is here ([`container_sees`]). An
-//! engine on another machine or in a virtual machine reports paths of that machine, which
-//! may name other files here, and a single-file mount is not a directory: both are left to
-//! the container.
+//! A mount's host path is used only once it is verified (review M7 H-1): the container's
+//! process runs on this kernel, in a mount namespace of its own, and the mount's destination
+//! there is the very directory its source is here ([`container_sees`]). An engine on another
+//! machine or in a virtual machine reports paths of that machine, which may name other files
+//! here, and a single-file mount is not a directory: both are left to the container.
 
 use std::io;
 use std::os::fd::OwnedFd;
@@ -116,8 +115,8 @@ pub(super) struct HostStat {
     pub(super) modified: Option<std::time::SystemTime>,
 }
 
-/// Widens a field of `stat`: `st_mode` and `st_nlink` have 16 bits on macOS, and more on
-/// Linux, where a cast to their own type would be flagged.
+/// Widens a field of `stat`: `st_nlink` has 32 bits on aarch64 and 64 bits on x86-64, where a
+/// cast to its own type would be flagged.
 fn widen<T: Into<U>, U>(value: T) -> U {
     value.into()
 }
@@ -305,7 +304,6 @@ pub(super) fn check_canonical(path: &Beneath) -> Result<(), HostError> {
 
 /// The device and inode of a directory, opened at `root` and then one component of `rest` at
 /// a time without following links.
-#[cfg(target_os = "linux")]
 fn dir_identity(root: &Path, rest: &[u8]) -> Result<(u64, u64), HostError> {
     let beneath = Beneath::new(root, rest).ok_or(HostError::Link)?;
     let fd = open_dirs(&beneath.root, &beneath.components)?;
@@ -317,7 +315,6 @@ fn dir_identity(root: &Path, rest: &[u8]) -> Result<(u64, u64), HostError> {
 /// at `destination` (review M7 H-1): `destination` in the process's root is the same
 /// directory, by device and inode, as `source` here. A single-file mount fails, as does
 /// anything guru may not look at.
-#[cfg(target_os = "linux")]
 pub(super) fn container_sees(pid: u32, source: &Path, destination: &[u8]) -> bool {
     let root = PathBuf::from(format!("/proc/{pid}/root"));
     match (dir_identity(source, b""), dir_identity(&root, destination)) {
@@ -329,7 +326,6 @@ pub(super) fn container_sees(pid: u32, source: &Path, destination: &[u8]) -> boo
 /// Whether the process `pid` runs in a mount namespace other than guru's, as a container's
 /// does. A process in guru's own namespace sees guru's files: an engine elsewhere may report
 /// the id of a process that happens to exist here.
-#[cfg(target_os = "linux")]
 pub(super) fn own_mount_namespace(pid: u32) -> bool {
     match (
         std::fs::read_link(format!("/proc/{pid}/ns/mnt")),
@@ -343,7 +339,6 @@ pub(super) fn own_mount_namespace(pid: u32) -> bool {
 /// The user id on this machine of the user `uid` in the container whose process is `pid`,
 /// from its user namespace's map. A container in guru's own user namespace (a rootful engine
 /// run by root) has guru's ids; its map would tell them in the parent namespace instead.
-#[cfg(target_os = "linux")]
 pub(super) fn host_uid(pid: u32, uid: u32) -> Option<u32> {
     let theirs = std::fs::read_link(format!("/proc/{pid}/ns/user")).ok()?;
     if std::fs::read_link("/proc/self/ns/user").ok()? == theirs {
@@ -354,7 +349,6 @@ pub(super) fn host_uid(pid: u32, uid: u32) -> Option<u32> {
 }
 
 /// Maps `uid` through the lines of a `uid_map` (`inside outside count`).
-#[cfg(target_os = "linux")]
 fn map_uid(map: &str, uid: u32) -> Option<u32> {
     map.lines().find_map(|line| {
         let mut fields = line.split_whitespace().map(str::parse::<u32>);
@@ -372,7 +366,6 @@ fn map_uid(map: &str, uid: u32) -> Option<u32> {
 
 /// The id of the user `name` in the `/etc/passwd` of the container whose process is `pid`,
 /// read without following links and at most 1 MiB of it.
-#[cfg(target_os = "linux")]
 pub(super) fn container_user_id(pid: u32, name: &str) -> Option<u32> {
     use std::io::Read;
     let root = PathBuf::from(format!("/proc/{pid}/root"));
@@ -383,7 +376,6 @@ pub(super) fn container_user_id(pid: u32, name: &str) -> Option<u32> {
 }
 
 /// The user id of `name` in the lines of a `passwd` file (`name:password:uid:...`).
-#[cfg(target_os = "linux")]
 fn passwd_uid(text: &str, name: &str) -> Option<u32> {
     text.lines().find_map(|line| {
         let mut fields = line.split(':');
@@ -418,7 +410,6 @@ impl HostWrite {
             return Err(HostError::Io(io::Error::from(io::ErrorKind::IsADirectory)));
         };
         let dir = open_dirs(&path.root, dirs)?;
-        // The mode is kept as the host's own type, which is narrower on macOS.
         let (existing, existing_mode) =
             match rustix::fs::statat(&dir, os(last), AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat) => (
@@ -727,7 +718,6 @@ mod tests {
         assert_eq!(std::fs::metadata(&file).expect("stat").gid(), group);
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_mount_is_verified_by_the_directory_the_process_sees() {
         let source = tempfile::tempdir().expect("tempdir");
@@ -747,7 +737,6 @@ mod tests {
         assert!(!own_mount_namespace(u32::MAX));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn container_users_map_to_host_users() {
         let rootless = "         0       1000          1\n         1     100000      65536\n";

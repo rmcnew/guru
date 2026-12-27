@@ -211,8 +211,8 @@ impl Harness {
             match self.next().await {
                 GitEvent::Opened { result, .. } => {
                     let repository = result.expect("opened");
-                    // Spelled without symbolic links, as `git` spells them: on macOS the
-                    // temporary directory is under `/var`, a link to `/private/var`.
+                    // Spelled without symbolic links, as `git` spells them, in case the
+                    // temporary directory is reached through one.
                     let real = root.to_local().canonicalize().expect("the root exists");
                     let real = EnvPath::from_local(&real).expect("absolute");
                     let git_dir = real.join(b".git").expect("path");
@@ -622,8 +622,7 @@ async fn a_change_to_the_index_is_noticed() {
 }
 
 /// A repository opened through a symbolic link to its directory has its Git directories
-/// spelled without links, as the events of the watch spell them on macOS, where the temporary
-/// directory is under `/var`, a link to `/private/var`.
+/// spelled without links, as `git` spells them, and its watch still reports changes.
 #[tokio::test]
 async fn a_repository_opened_through_a_link_is_watched_by_its_real_paths() {
     if !have_git() {

@@ -9,7 +9,8 @@
 //! file patterns (`:help file-pattern`); every other byte matches itself. A pattern that starts
 //! with `$TMPDIR` stands for the temporary directory, without its trailing slashes. A file is
 //! on the list if its path as given or its canonical path matches, because a path can reach a
-//! listed directory through a symbolic link (on macOS, `/tmp` is a link to `/private/tmp`).
+//! listed directory through a symbolic link (on a macOS SSH host, `/tmp` is a link to
+//! `/private/tmp`).
 
 use crate::env::{EnvHandle, EnvPath};
 
@@ -214,7 +215,7 @@ mod tests {
 
     #[test]
     fn tmpdir_is_expanded_without_its_trailing_slash() {
-        // G26: macOS sets TMPDIR with a trailing slash; `$TMPDIR/*` must not become `T//*`.
+        // G26: TMPDIR can be set with a trailing slash; `$TMPDIR/*` must not become `T//*`.
         let skip = SkipList::defaults(&[
             b"/var/folders/ab/T/".as_slice(),
             b"/private/var/folders/ab/T",

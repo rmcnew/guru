@@ -93,10 +93,6 @@ fn unavailable(error: arboard::Error) -> ClipboardError {
     }
 }
 
-#[cfg(all(
-    unix,
-    not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))
-))]
 fn linux_kind(selection: ClipboardSelection) -> arboard::LinuxClipboardKind {
     match selection {
         ClipboardSelection::Clipboard => arboard::LinuxClipboardKind::Clipboard,
@@ -106,52 +102,21 @@ fn linux_kind(selection: ClipboardSelection) -> arboard::LinuxClipboardKind {
 
 impl ClipboardBackend for SystemClipboard {
     fn get(&mut self, selection: ClipboardSelection) -> Result<String, ClipboardError> {
-        let clipboard = self.clipboard()?;
-        #[cfg(all(
-            unix,
-            not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))
-        ))]
-        {
-            use arboard::GetExtLinux;
-            clipboard
-                .get()
-                .clipboard(linux_kind(selection))
-                .text()
-                .map_err(unavailable)
-        }
-        #[cfg(not(all(
-            unix,
-            not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))
-        )))]
-        {
-            // Systems without a primary selection use the clipboard for both.
-            let _ = selection;
-            clipboard.get_text().map_err(unavailable)
-        }
+        use arboard::GetExtLinux;
+        self.clipboard()?
+            .get()
+            .clipboard(linux_kind(selection))
+            .text()
+            .map_err(unavailable)
     }
 
     fn set(&mut self, selection: ClipboardSelection, text: &str) -> Result<(), ClipboardError> {
-        let clipboard = self.clipboard()?;
-        #[cfg(all(
-            unix,
-            not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))
-        ))]
-        {
-            use arboard::SetExtLinux;
-            clipboard
-                .set()
-                .clipboard(linux_kind(selection))
-                .text(text)
-                .map_err(unavailable)
-        }
-        #[cfg(not(all(
-            unix,
-            not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))
-        )))]
-        {
-            let _ = selection;
-            clipboard.set_text(text).map_err(unavailable)
-        }
+        use arboard::SetExtLinux;
+        self.clipboard()?
+            .set()
+            .clipboard(linux_kind(selection))
+            .text(text)
+            .map_err(unavailable)
     }
 }
 

@@ -1,5 +1,8 @@
 //! `guru`: a terminal text editor with Vim key bindings, written in async Rust.
 //!
+//! guru runs on Linux only (design D6, NFR-8): the crate compiles only for Linux targets.
+//! Remote hosts reached over SSH can be any POSIX system.
+//!
 //! # Layers (design §4.2)
 //!
 //! | Module | Layer | Contents |
@@ -45,6 +48,11 @@
 //! | `tree-sitter`, `tree-sitter-*` | Incremental parsing and highlight queries (design §9.2); each grammar crate is built in behind its `lang-*` feature |
 //! | `unicode-segmentation`, `unicode-width` | Grapheme clusters and display widths |
 //! | `zeroize` | Clears passwords and passphrases typed for `ssh` from memory once sent (design G23) |
+
+// Linux interfaces (`/proc`, namespaces, `XDG_RUNTIME_DIR`) are used without fallbacks for
+// other systems, so a build for one stops here with a clear message (design D6).
+#[cfg(not(target_os = "linux"))]
+compile_error!("guru supports only Linux (design D6)");
 
 pub mod acp;
 pub mod app;

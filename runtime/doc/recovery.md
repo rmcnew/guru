@@ -42,8 +42,8 @@ When edits cannot be protected (a full disk, for example), the status line shows
 Files in temporary and shared-memory directories (`/tmp`, `/var/tmp`, `$TMPDIR`, `/dev/shm`,
 `/run/user`, also when reached through a symbolic link) often hold secrets, so their recovery
 data stays in `$XDG_RUNTIME_DIR`, which is cleared on reboot. Where there is no runtime
-directory (macOS), recovery is off for them. `[persist] skip` in the configuration replaces
-the list.
+directory (`XDG_RUNTIME_DIR` is unset), recovery is off for them. `[persist] skip` in the
+configuration replaces the list.
 
 A buffer's edits are journaled only once guru knows whether its file is on the list; a file
 whose environment cannot be reached counts as on it. Text yanked or deleted in such a file is
