@@ -58,9 +58,10 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// after guru exits or crashes, and guru keeps an SFTP channel open while it runs.
 const CONTROL_PERSIST: &str = "60";
 
-/// The longest control socket path: macOS allows 104 bytes for a socket's path, and `ssh`
-/// adds a random suffix of 17 bytes while it creates the socket.
-pub const MAX_CONTROL_PATH: usize = 104 - 18;
+/// The longest control socket path: Linux allows 108 bytes for a socket's path, the
+/// terminating NUL included, and `ssh` adds a random suffix of 17 bytes while it creates the
+/// socket.
+pub const MAX_CONTROL_PATH: usize = 108 - 18;
 
 /// Relays prompts from `ssh` to the user while a connection is made (design Q1, G23).
 pub trait Askpass: Send + Sync + fmt::Debug {

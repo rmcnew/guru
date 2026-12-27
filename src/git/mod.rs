@@ -472,8 +472,7 @@ async fn open(env: &EnvHandle, config: &GitConfig, root: &EnvPath) -> Result<Rep
     // `git` spells the Git directory without symbolic links too.
     let git_dir = path(lines.next());
     // Relative to `root`, where `git` ran, unless it is a linked work tree's. Spelled without
-    // symbolic links, as the Git directory is, so that the two compare and the watch knows
-    // the paths of its events, which macOS gives without links.
+    // symbolic links, as the Git directory is, so that the two compare.
     let common_dir = lines.next().and_then(|line| {
         if line.starts_with(b"/") {
             EnvPath::new(line.to_vec()).ok()

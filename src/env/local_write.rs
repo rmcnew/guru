@@ -36,7 +36,7 @@ fn unique_suffix() -> String {
     format!("{}.{n}", std::process::id())
 }
 
-/// The longest file name that Linux and macOS file systems allow, in bytes (`NAME_MAX`).
+/// The longest file name that Linux file systems allow, in bytes (`NAME_MAX`).
 const NAME_MAX: usize = 255;
 
 /// Builds `{prefix}{name}{suffix}`, shortening `name` at a character boundary so that the

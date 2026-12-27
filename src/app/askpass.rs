@@ -46,7 +46,7 @@ const REQUEST_LIMIT: u64 = 16 * 1024;
 /// The longest answer the helper reads.
 const ANSWER_LIMIT: u64 = 64 * 1024;
 
-/// The longest socket path: macOS allows 104 bytes.
+/// The longest socket path: Linux allows 108 bytes, the terminating NUL included.
 pub const MAX_SOCKET_PATH: usize = 100;
 
 /// How long a prompt waits for its answer; `ssh` gives up on its own before that.

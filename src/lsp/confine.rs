@@ -57,8 +57,8 @@ pub(crate) fn under<'a>(root: &EnvPath, path: &'a EnvPath) -> Option<&'a [u8]> {
 }
 
 /// Checks one path: under the root and in no protected directory. The names are compared
-/// without regard to ASCII case, because on a case-insensitive file system (macOS, or a
-/// container's mount of one) `.GIT` is `.git`.
+/// without regard to ASCII case, because on a case-insensitive file system (FAT, casefolded
+/// ext4, an SSH host's on macOS, or a container's mount of one) `.GIT` is `.git`.
 fn check(root: &EnvPath, path: &EnvPath) -> Result<(), String> {
     let Some(rest) = under(root, path) else {
         return Err(format!("{path} is outside the project {root}"));

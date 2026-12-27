@@ -1,6 +1,6 @@
 # guru
 
-A terminal text editor with Vim key bindings and grammar, written in async Rust.
+A terminal text editor for Linux with Vim key bindings and grammar, written in async Rust.
 
 guru edits files with Vim's Normal, Insert, Replace, Visual, and Command-line modes,
 operators, motions, text objects, counts, registers (including the system clipboard), macros,
@@ -96,12 +96,12 @@ Recovery data lives in `$XDG_STATE_HOME/guru/recovery/`, never next to the file.
 temporary and shared-memory directories (`/tmp`, `/var/tmp`, `$TMPDIR`, `/dev/shm`,
 `/run/user`, also when reached through a symbolic link) often hold secrets, so their recovery
 data stays in `$XDG_RUNTIME_DIR`, which is cleared on reboot; where there is no runtime
-directory (macOS), recovery is off for them. The list can be replaced with `[persist] skip`.
-A buffer's edits are journaled only once guru knows whether its file is on that list; a file
-whose environment cannot be reached counts as on it. Saving a file or discarding its changes
-removes its recovery data, and so does quitting normally. When edits cannot be protected (a
-full disk, for example), the status line shows `[unprotected]` and a warning repeats at most
-once a minute.
+directory (`XDG_RUNTIME_DIR` is unset), recovery is off for them. The list can be replaced
+with `[persist] skip`. A buffer's edits are journaled only once guru knows whether its file is
+on that list; a file whose environment cannot be reached counts as on it. Saving a file or
+discarding its changes removes its recovery data, and so does quitting normally. When edits
+cannot be protected (a full disk, for example), the status line shows `[unprotected]` and a
+warning repeats at most once a minute.
 
 Recovery directories and files must belong to the user; guru gives them modes 0700 and 0600
 again if they have others, and refuses data that belongs to someone else. Recovery data larger

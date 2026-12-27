@@ -3,7 +3,7 @@ name: Release
 # Builds the release binaries for the NFR-8 platforms when a version tag is pushed, and puts them
 # in a draft GitHub release for the maintainer to check and publish (plan M9.6). publish.yml
 # publishes the crate from the same tag. Release builds hold no contract checks, however they
-# are built (design D34); the native builds check that with tests/release_contracts.rs.
+# are built (design D34); each build checks that with tests/release_contracts.rs.
 
 on:
   push:
@@ -29,17 +29,8 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
-            native: true
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-            native: true
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            native: true
-          # Built on Apple silicon for Intel Macs; Apple's compilers build both.
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            native: false
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -56,11 +47,9 @@ jobs:
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Check that contracts are compiled out (design D34)
-        if: matrix.native
         run: cargo test --release --locked --target ${{ matrix.target }} --test release_contracts
 
       - name: Show the version
-        if: matrix.native
         run: target/${{ matrix.target }}/release/guru --version
 
       - name: Package

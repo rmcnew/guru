@@ -15,8 +15,8 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 const ROWS: u16 = 24;
 
 /// Columns of the pseudo-terminal. Messages show absolute paths, and temporary directories can
-/// be long (macOS uses `/private/var/folders/.../T/`), so the terminal is wide enough for a
-/// message about any test file to be shown whole instead of cut off at the right edge.
+/// be long (`$TMPDIR` can be anywhere), so the terminal is wide enough for a message about any
+/// test file to be shown whole instead of cut off at the right edge.
 const COLS: u16 = 200;
 
 /// How long a test waits for the editor to show something or to exit.
