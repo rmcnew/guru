@@ -11,7 +11,7 @@ use std::fmt;
 use std::ops::Range;
 
 use contracts::*;
-use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::core::location::EnvPath;
@@ -21,11 +21,8 @@ use crate::core::violation;
 /// The most grapheme clusters of a configuration's name that guru keeps.
 pub const NAME_LIMIT: usize = 60;
 
-/// The UTF-8 byte-order mark, which some editors write at the start of a file.
-const BOM: &[u8] = b"\xEF\xBB\xBF";
-
 /// Why a `devcontainer.json` could not be read. Lines and columns count from 1; columns count
-/// bytes, as `serde_json` does.
+/// bytes, as `serde_json` does, and leave out a byte-order mark, as guru's buffer does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum DevcontainerParseError {
     /// A block comment has no `*/`.
@@ -53,16 +50,23 @@ pub enum DevcontainerParseError {
 /// offers to start the devcontainer, and in the list of configurations.
 ///
 /// The file is JSON with comments (JSONC), as the Dev Container specification allows: `//`
-/// and `/* */` comments, and a comma before `]` or `}`. The name is `None` when it is missing,
-/// not a string, or blank, and it is cut at [`NAME_LIMIT`] grapheme clusters. Control
-/// characters are kept: the UI shows them visibly. When the file names `name` more than once,
-/// the last one counts, as in JavaScript.
+/// and `/* */` comments, and a comma after the last element of an array or object. A leading
+/// byte-order mark is left out, as guru leaves it out when it loads a file, so that an error's
+/// column is the one guru shows.
+///
+/// The name is `None` when it is missing, not a string, or blank. Whitespace around it is left
+/// out, and it is cut at [`NAME_LIMIT`] grapheme clusters. Control characters are kept: the UI
+/// shows them visibly. When the file names `name` more than once, the last one counts, as in
+/// JavaScript. Every other value, a `name` that is not a string included, is skipped without
+/// being stored.
 ///
 /// # Errors
 ///
 /// Returns [`DevcontainerParseError::UnclosedComment`] for a block comment without an end,
 /// [`DevcontainerParseError::Syntax`] for text that is not JSON with comments, and
-/// [`DevcontainerParseError::NotAnObject`] for JSON that is not an object.
+/// [`DevcontainerParseError::NotAnObject`] for JSON that is not an object. `serde_json` reads
+/// a number before guru learns that it is not a string, so a `name` that is a number too large
+/// for a 64-bit float is also a syntax error.
 ///
 /// # Examples
 ///
@@ -82,43 +86,47 @@ pub enum DevcontainerParseError {
 /// # }
 /// ```
 pub fn parse_config_name(text: &str) -> Result<Option<String>, DevcontainerParseError> {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let json = strip_jsonc(text.as_bytes())?;
     let mut deserializer = serde_json::Deserializer::from_slice(&json);
     let name = deserializer
         .deserialize_map(NameVisitor)
         .map_err(|e| json_error(&e))?;
     deserializer.end().map_err(|e| json_error(&e))?;
-    Ok(name.and_then(cut_name))
+    Ok(name)
 }
 
 /// Turns JSON with comments into plain JSON of the same length.
 ///
-/// One pass over the bytes, outside strings, replaces each comment, a leading byte-order
-/// mark, and each comma that only whitespace and comments separate from a `]` or `}` with
-/// spaces. Line breaks inside comments stay. Since nothing moves, two tokens around a comment
-/// never join (`1/*x*/2` stays two numbers, which is an error), and the JSON parser's lines
-/// and columns are those of the file. A comment is a run of whole characters between ASCII
-/// delimiters, so the result is still UTF-8.
+/// One pass over the bytes, outside strings, replaces each comment, and each trailing comma,
+/// with spaces. A trailing comma follows a value, and only whitespace and comments separate it
+/// from a `]` or `}`; a comma after `{`, `[`, `:`, or another comma stays, so that the JSON
+/// parser rejects `{,}` and `[1,,]`. A `//` comment ends at a line feed or a carriage return,
+/// as in the Dev Containers CLI's parser, and line breaks inside comments stay. Since nothing
+/// moves, two tokens around a comment never join (`1/*x*/2` stays two numbers, which is an
+/// error), and the JSON parser's lines and columns are those of the text. A comment is a run of
+/// whole characters between ASCII delimiters, so the result is still UTF-8.
 fn strip_jsonc(text: &[u8]) -> Result<Vec<u8>, DevcontainerParseError> {
     let mut out = text.to_vec();
-    if out.starts_with(BOM) {
-        blank(&mut out, 0..BOM.len());
-    }
-    // The last comma outside a string with nothing but whitespace and comments after it.
+    // The last comma outside a string that followed a value, with nothing but whitespace and
+    // comments after it.
     let mut comma = None;
+    // Whether the last token outside whitespace and comments ends a value.
+    let mut after_value = false;
     let mut i = 0;
     while let Some(&byte) = out.get(i) {
         let next = out.get(i + 1).copied();
         match (byte, next) {
             (b'"', _) => {
                 comma = None;
+                after_value = true;
                 i = string_end(&out, i);
                 continue;
             }
             (b'/', Some(b'/')) => {
                 let end = out
                     .get(i..)
-                    .and_then(|rest| rest.iter().position(|&b| b == b'\n'))
+                    .and_then(|rest| rest.iter().position(|&b| b == b'\n' || b == b'\r'))
                     .map_or(out.len(), |p| i + p);
                 blank(&mut out, i..end);
                 i = end;
@@ -138,14 +146,25 @@ fn strip_jsonc(text: &[u8]) -> Result<Vec<u8>, DevcontainerParseError> {
                 i = end;
                 continue;
             }
-            (b',', _) => comma = Some(i),
+            (b',', _) => {
+                comma = after_value.then_some(i);
+                after_value = false;
+            }
             (b']' | b'}', _) => {
                 if let Some(at) = comma.take() {
                     blank(&mut out, at..at + 1);
                 }
+                after_value = true;
+            }
+            (b'{' | b'[' | b':', _) => {
+                comma = None;
+                after_value = false;
             }
             (b' ' | b'\t' | b'\r' | b'\n', _) => {}
-            _ => comma = None,
+            _ => {
+                comma = None;
+                after_value = true;
+            }
         }
         i += 1;
     }
@@ -199,18 +218,28 @@ fn json_error(error: &serde_json::Error) -> DevcontainerParseError {
     }
 }
 
-/// The name, unless it is blank, cut at [`NAME_LIMIT`] grapheme clusters.
-fn cut_name(mut name: String) -> Option<String> {
-    if name.trim().is_empty() {
+/// The name without the whitespace around it, cut at [`NAME_LIMIT`] grapheme clusters, or
+/// `None` if it is blank. Whitespace is left out before the cut, so that it never takes the
+/// place of the name's text, and again after it.
+#[ensures(
+    ret.as_deref().is_none_or(|name| !name.is_empty() && name.trim() == name),
+    "a name is neither blank nor surrounded by whitespace"
+)]
+#[ensures(
+    ret.as_deref().is_none_or(|name| name.graphemes(true).count() <= NAME_LIMIT),
+    "a name has at most the limit's grapheme clusters"
+)]
+fn cut_name(name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() {
         return None;
     }
-    if let Some((end, _)) = name.grapheme_indices(true).nth(NAME_LIMIT) {
-        // A grapheme cluster starts at a character boundary, so this always cuts.
-        if name.is_char_boundary(end) {
-            name.truncate(end);
-        }
-    }
-    Some(name)
+    let end = name
+        .grapheme_indices(true)
+        .nth(NAME_LIMIT)
+        .map_or(name.len(), |(end, _)| end);
+    // A grapheme cluster starts at a character boundary, so `get` always finds the prefix.
+    Some(name.get(..end).unwrap_or(name).trim_end().to_owned())
 }
 
 /// Reads the top-level object, keeping only the value of `name`. Other values are skipped
@@ -228,13 +257,68 @@ impl<'de> Visitor<'de> for NameVisitor {
         let mut name = None;
         while let Some(key) = map.next_key::<IsName>()? {
             if key.0 {
-                let value: serde_json::Value = map.next_value()?;
-                name = value.as_str().map(str::to_owned);
+                name = map.next_value::<NameValue>()?.0;
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
         }
         Ok(name)
+    }
+}
+
+/// The value of a `name` key: the name, as [`cut_name`] leaves it, if the value is a string,
+/// and `None` otherwise. An array or object is skipped as [`IgnoredAny`] skips it: without
+/// building it, and without recursion however deep it is.
+struct NameValue(Option<String>);
+
+impl<'de> Deserialize<'de> for NameValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(NameValueVisitor)
+    }
+}
+
+/// Reads a [`NameValue`].
+struct NameValueVisitor;
+
+impl<'de> Visitor<'de> for NameValueVisitor {
+    type Value = NameValue;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<NameValue, E> {
+        Ok(NameValue(cut_name(name)))
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<NameValue, E> {
+        Ok(NameValue(None))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<NameValue, E> {
+        Ok(NameValue(None))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<NameValue, E> {
+        Ok(NameValue(None))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<NameValue, E> {
+        Ok(NameValue(None))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<NameValue, E> {
+        Ok(NameValue(None))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<NameValue, A::Error> {
+        IgnoredAny.visit_seq(seq)?;
+        Ok(NameValue(None))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<NameValue, A::Error> {
+        IgnoredAny.visit_map(map)?;
+        Ok(NameValue(None))
     }
 }
 
@@ -282,13 +366,14 @@ pub struct DevcontainerConfig {
 }
 
 impl DevcontainerConfig {
-    /// The configuration in the file `path`, named `name`. A blank name is no name, and a long
-    /// one is cut at [`NAME_LIMIT`] grapheme clusters, as [`parse_config_name`] does.
+    /// The configuration in the file `path`, named `name`, which is kept as
+    /// [`parse_config_name`] keeps a name: without the whitespace around it, cut at
+    /// [`NAME_LIMIT`] grapheme clusters, and no name at all if it is blank.
     #[must_use]
     pub fn new(path: EnvPath, name: Option<String>) -> Self {
         Self {
             path,
-            name: name.and_then(cut_name),
+            name: name.as_deref().and_then(cut_name),
         }
     }
 
@@ -334,33 +419,40 @@ pub struct DevcontainerProject {
 impl DevcontainerProject {
     /// The project in `root` with `configs`, found by a search that began in `start`.
     ///
-    /// Discovery builds canonical paths, so `start` and every configuration are inside `root`.
-    /// If not, this returns `None` and logs the violation (in release builds, where the
-    /// contracts are not checked), so that no configuration outside the project is offered.
+    /// Discovery builds canonical paths, so no path has a `..` component, and `start` and
+    /// every configuration are inside `root`. If not, this returns `None` and logs the
+    /// violation (in release builds, where the contracts are not checked), so that no
+    /// configuration outside the project is offered. A path is inside `root` when it begins
+    /// with `root`'s components and has no `..` component: a prefix alone does not tell where
+    /// `..` leads.
     ///
     /// # Panics
     ///
-    /// Panics in debug and test builds if `configs` is empty, if `start` is not inside `root`,
-    /// or if a configuration is not inside `root` (contract violations).
+    /// Panics in debug and test builds if `configs` is empty, if `root` has a `..` component,
+    /// if `start` is not inside `root`, or if a configuration is not inside `root` (contract
+    /// violations).
     #[must_use]
     #[requires(!configs.is_empty(), "a devcontainer project has a configuration")]
-    #[requires(covers(&root, &start), "the start directory is inside the project root")]
+    #[requires(!has_parent_component(&root), "the project root has no `..` component")]
+    #[requires(within(&root, &start), "the start directory is inside the project root")]
     #[requires(
-        configs.iter().all(|c| covers(&root, c.path())),
+        configs.iter().all(|c| within(&root, c.path())),
         "every configuration is inside the project root"
     )]
     pub fn new(root: EnvPath, start: EnvPath, configs: Vec<DevcontainerConfig>) -> Option<Self> {
-        const FUNCTION: &str = "DevcontainerProject::new";
-        if configs.is_empty() {
-            violation::report(FUNCTION, "a devcontainer project has a configuration");
-            return None;
-        }
-        if !covers(&root, &start) {
-            violation::report(FUNCTION, "the start directory is inside the project root");
-            return None;
-        }
-        if !configs.iter().all(|c| covers(&root, c.path())) {
-            violation::report(FUNCTION, "every configuration is inside the project root");
+        let failed = if configs.is_empty() {
+            Some("a devcontainer project has a configuration")
+        } else if has_parent_component(&root) {
+            Some("the project root has no `..` component")
+        } else if !within(&root, &start) {
+            Some("the start directory is inside the project root")
+        } else if !configs.iter().all(|c| within(&root, c.path())) {
+            Some("every configuration is inside the project root")
+        } else {
+            None
+        };
+        if let Some(message) = failed {
+            violation::report("DevcontainerProject::new", message);
             return None;
         }
         Some(Self {
@@ -387,6 +479,16 @@ impl DevcontainerProject {
     pub fn configs(&self) -> &[DevcontainerConfig] {
         &self.configs
     }
+}
+
+/// Whether `path` has a `..` component, which a prefix check such as [`covers`] does not see.
+fn has_parent_component(path: &EnvPath) -> bool {
+    path.as_bytes().split(|&b| b == b'/').any(|c| c == b"..")
+}
+
+/// Whether `path` is `root` or below it, with no `..` component that could lead out of it.
+fn within(root: &EnvPath, path: &EnvPath) -> bool {
+    covers(root, path) && !has_parent_component(path)
 }
 
 /// When guru offers to start a project's devcontainer: the `[container] detect` setting.
@@ -433,8 +535,10 @@ impl fmt::Display for DetectMode {
 /// `root`, so that guru opens the folder it was started in.
 ///
 /// A path below the root that holds a `..` component could leave the root, so the workspace
-/// folder alone is used then. Returns `None`, and logs the violation, if `start` is not inside
-/// `root` (in release builds, where the contract is not checked).
+/// folder alone is used then. `remote_folder` is the CLI's answer and is used as it is: only
+/// components that name a folder are added to it, so the location is in whatever folder it
+/// names. Returns `None`, and logs the violation, if `start` is not inside `root` (in release
+/// builds, where the contract is not checked).
 ///
 /// # Panics
 ///
@@ -546,19 +650,98 @@ mod tests {
     fn trailing_commas_are_allowed() {
         let text = "{\"name\": \"C\", \"a\": [1, 2, /* c */ ], \"b\": {\"c\": 1,},\n // end\n}";
         assert_eq!(name(text), Some("C".to_string()));
+        // After an array, an object, a literal, and a string.
+        let text = r#"{"a": [], "b": {}, "c": [true, null,], "name": "D",}"#;
+        assert_eq!(name(text), Some("D".to_string()));
     }
 
     #[test]
     fn a_doubled_comma_is_still_an_error() {
-        assert!(matches!(
-            parse_config_name(r#"{"a": [1,,]}"#),
-            Err(DevcontainerParseError::Syntax { .. })
-        ));
+        for text in [r#"{"a": [1,,]}"#, r#"{"a": 1,,}"#, r#"{"a": 1, /* c */ ,}"#] {
+            assert!(
+                matches!(
+                    parse_config_name(text),
+                    Err(DevcontainerParseError::Syntax { .. })
+                ),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_comma_that_follows_no_value_is_an_error() {
+        // JSONC allows a comma after the last element, not one with no element before it.
+        assert_eq!(
+            parse_config_name("{,}"),
+            Err(DevcontainerParseError::Syntax { line: 1, column: 2 })
+        );
+        for text in [
+            "{ /* c */ , }",
+            r#"{"a": [ /* c */ ,]}"#,
+            r#"{"name": "Rust", "features": [,]}"#,
+            r#"{"name": "Rust", "features": {,}}"#,
+            r#"{"a":,}"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_config_name(text),
+                    Err(DevcontainerParseError::Syntax { .. })
+                ),
+                "{text}"
+            );
+        }
     }
 
     #[test]
     fn a_byte_order_mark_is_left_out() {
         assert_eq!(name("\u{FEFF}{\"name\": \"BOM\"}"), Some("BOM".to_string()));
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_move_error_positions() {
+        // guru drops the mark when it loads the file, so the first line's columns are those
+        // of the text without it.
+        assert_eq!(
+            parse_config_name("\u{FEFF}{/*"),
+            Err(DevcontainerParseError::UnclosedComment { line: 1, column: 2 })
+        );
+        for text in ["{/*", "{\"a\": x}", "{\n\"a\": x}", "{,}"] {
+            assert_eq!(
+                parse_config_name(&format!("\u{FEFF}{text}")),
+                parse_config_name(text),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_leading_byte_order_mark_is_left_out() {
+        for text in [" \u{FEFF}{}", "{}\u{FEFF}", "\u{FEFF}\u{FEFF}{}"] {
+            assert!(
+                matches!(
+                    parse_config_name(text),
+                    Err(DevcontainerParseError::Syntax { .. })
+                ),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_comment_ends_at_a_carriage_return() {
+        // As in the Dev Containers CLI's parser, for files with old Mac line endings.
+        assert_eq!(
+            name("// header\r{\"name\": \"Rust\"}"),
+            Some("Rust".to_string())
+        );
+        assert_eq!(
+            name("{\"name\": \"Rust\" // c\r}"),
+            Some("Rust".to_string())
+        );
+        assert_eq!(
+            name("{\r\n// c\r\n\"name\": \"Go\"\r\n}"),
+            Some("Go".to_string())
+        );
     }
 
     #[test]
@@ -630,17 +813,48 @@ mod tests {
     #[test]
     fn deep_nesting_never_overflows_the_stack() {
         let depth = 100_000;
-        let deep = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
-        // A deep `name` stops at serde_json's recursion limit, an error.
+        let arrays = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        let objects = format!("{}1{}", r#"{"a":"#.repeat(depth), "}".repeat(depth));
+        // Values are skipped without recursion, however deep, a `name` that is not a string
+        // included.
+        for deep in [&arrays, &objects] {
+            assert_eq!(name(&format!(r#"{{"name": {deep}}}"#)), None);
+            assert_eq!(
+                name(&format!(r#"{{"other": {deep}, "name": "x"}}"#)),
+                Some("x".to_string())
+            );
+            assert_eq!(
+                name(&format!(r#"{{"name": "x", "name": {deep}}}"#)),
+                None,
+                "the last name counts"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_an_array_or_object_is_skipped_without_reading_its_values() {
+        // Numbers inside are skipped, not converted, so one too large for a float is no
+        // error, as it is none in `other`.
+        for value in [
+            "[1e999]",
+            "{\"a\": -1e999}",
+            "[1, {\"name\": \"inner\"}, [\"x\"]]",
+        ] {
+            assert_eq!(name(&format!(r#"{{"name": {value}}}"#)), None, "{value}");
+        }
+        let many = format!("[{}0]", "0,".repeat(100_000));
+        assert_eq!(name(&format!(r#"{{"name": {many}, "image": "x"}}"#)), None);
+    }
+
+    #[test]
+    fn a_name_that_is_a_number_too_large_for_a_float_is_an_error() {
+        // serde_json converts a number before guru learns its type; the configuration is then
+        // shown without a name, as it would be if the number were read.
         assert!(matches!(
-            parse_config_name(&format!(r#"{{"name": {deep}}}"#)),
+            parse_config_name(r#"{"name": 1e999}"#),
             Err(DevcontainerParseError::Syntax { .. })
         ));
-        // Other values are skipped without recursion, however deep.
-        assert_eq!(
-            name(&format!(r#"{{"other": {deep}, "name": "x"}}"#)),
-            Some("x".to_string())
-        );
+        assert_eq!(name(r#"{"name": 1e308}"#), None);
     }
 
     // ----------------------------------------------------------------------------------------
@@ -664,6 +878,50 @@ mod tests {
     fn a_blank_name_is_none() {
         assert_eq!(name(r#"{"name": ""}"#), None);
         assert_eq!(name(r#"{"name": " \t "}"#), None);
+        assert_eq!(name(r#"{"name": "\n\u3000\u2028"}"#), None);
+        let spaces = " ".repeat(NAME_LIMIT * 3);
+        assert_eq!(name(&format!(r#"{{"name": "{spaces}"}}"#)), None);
+    }
+
+    #[test]
+    fn whitespace_around_a_name_is_left_out() {
+        assert_eq!(name(r#"{"name": "  Rust \t"}"#), Some("Rust".to_string()));
+        assert_eq!(
+            name(r#"{"name": "\u3000Go\u2028"}"#),
+            Some("Go".to_string())
+        );
+        // Whitespace inside the name stays.
+        assert_eq!(
+            name(r#"{"name": " Rust  stable "}"#),
+            Some("Rust  stable".to_string())
+        );
+    }
+
+    #[test]
+    fn leading_whitespace_never_takes_the_place_of_the_name() {
+        // Sixty spaces before the text once filled the limit, leaving a blank name.
+        let padded = format!("{}Rust", " ".repeat(NAME_LIMIT));
+        assert_eq!(
+            name(&format!(r#"{{"name": "{padded}"}}"#)),
+            Some("Rust".to_string())
+        );
+        let config = DevcontainerConfig::new(path("/a/devcontainer.json"), Some(padded));
+        assert_eq!(config.name(), Some("Rust"));
+    }
+
+    #[test]
+    fn a_cut_never_ends_in_whitespace() {
+        // The cut falls inside the run of spaces.
+        let text = format!("Rust{}x", " ".repeat(NAME_LIMIT * 2));
+        assert_eq!(
+            name(&format!(r#"{{"name": "{text}"}}"#)),
+            Some("Rust".to_string())
+        );
+        let text = format!("{} x", "y".repeat(NAME_LIMIT - 1));
+        assert_eq!(
+            name(&format!(r#"{{"name": "{text}"}}"#)),
+            Some("y".repeat(NAME_LIMIT - 1))
+        );
     }
 
     #[test]
@@ -765,6 +1023,66 @@ mod tests {
             path("/src/app"),
             vec![config("/etc/devcontainer.json")],
         );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "contracts are checked only with debug assertions"
+    )]
+    #[should_panic(expected = "the project root has no `..` component")]
+    fn a_root_with_a_parent_component_violates_the_contract() {
+        let _ = DevcontainerProject::new(
+            path("/src/app/.."),
+            path("/src/app/.."),
+            vec![config("/src/app/../.devcontainer.json")],
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "contracts are checked only with debug assertions"
+    )]
+    #[should_panic(expected = "the start directory is inside the project root")]
+    fn a_start_that_climbs_out_of_the_root_violates_the_contract() {
+        // Its bytes begin with the root's, but it names `/etc`.
+        let _ = DevcontainerProject::new(
+            path("/src/app"),
+            path("/src/app/a/../../../etc"),
+            vec![config("/src/app/.devcontainer.json")],
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "contracts are checked only with debug assertions"
+    )]
+    #[should_panic(expected = "every configuration is inside the project root")]
+    fn a_configuration_that_climbs_out_of_the_root_violates_the_contract() {
+        let _ = DevcontainerProject::new(
+            path("/src/app"),
+            path("/src/app"),
+            vec![
+                config("/src/app/.devcontainer/devcontainer.json"),
+                config("/src/app/.devcontainer/../../../etc/devcontainer.json"),
+            ],
+        );
+    }
+
+    #[test]
+    fn names_that_only_begin_with_two_dots_are_not_parent_components() {
+        let project = DevcontainerProject::new(
+            path("/src/app"),
+            path("/src/app/..data/x..."),
+            vec![config("/src/app/..devcontainer/.../devcontainer.json")],
+        );
+        assert!(project.is_some());
+        assert!(!has_parent_component(&path("/a/..b/c../...")));
+        assert!(has_parent_component(&path("/a/..")));
+        assert!(has_parent_component(&path("/../a")));
+        assert!(has_parent_component(&path("/a/../")));
     }
 
     #[test]

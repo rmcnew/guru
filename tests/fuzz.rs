@@ -134,6 +134,19 @@ fn text_of(alphabet: &'static str, max: usize) -> impl Strategy<Value = String> 
     proptest::collection::vec(pick, 0..max).prop_map(|chars| chars.into_iter().collect())
 }
 
+/// A `devcontainer.json` whose name has up to twice [`NAME_LIMIT`] spaces on either side, so
+/// that the spaces alone can fill the limit, around text that is often blank too.
+fn padded_name_json() -> impl Strategy<Value = Vec<u8>> {
+    let pad = 0..NAME_LIMIT * 2;
+    let text = text_of(" \t\u{3000}xé\u{301}", NAME_LIMIT * 2);
+    (pad.clone(), text, pad).prop_map(|(before, text, after)| {
+        let name = format!("{}{text}{}", " ".repeat(before), " ".repeat(after));
+        serde_json::json!({ "name": name, "image": "x" })
+            .to_string()
+            .into_bytes()
+    })
+}
+
 // ------------------------------------------------------------------------------------------
 // Seeds: valid inputs for the targets that damage them.
 // ------------------------------------------------------------------------------------------
@@ -456,19 +469,32 @@ proptest! {
     }
 
     /// `devcontainer.json`, which discovery reads in any project before it is trusted: a name,
-    /// if read, is never blank and never longer than the limit.
+    /// if read, is never blank, has no whitespace around it, and is never longer than the
+    /// limit. Plain JSON is JSON with comments, so an object that `serde_json` reads always
+    /// parses, with a name exactly when its `name` is a string that is not blank.
     #[test]
     fn fuzz_devcontainer_json(
         file in prop_oneof![
-            text_of("{}[]\",:/*\\ \n\tname01e\u{FEFF}\u{301}", 60).prop_map(String::into_bytes),
+            text_of("{}[]\",:/*\\ \n\r\tname01e\u{FEFF}\u{301}", 160)
+                .prop_map(String::into_bytes),
             damaged(DEVCONTAINER.as_bytes().to_vec(), 10),
+            padded_name_json(),
         ]
     ) {
         use unicode_segmentation::UnicodeSegmentation;
         let text = String::from_utf8_lossy(&file);
-        if let Ok(Some(name)) = parse_config_name(&text) {
-            prop_assert!(!name.trim().is_empty());
+        let parsed = parse_config_name(&text);
+        if let Ok(Some(name)) = &parsed {
+            prop_assert!(!name.is_empty());
+            prop_assert_eq!(name.trim(), name.as_str());
             prop_assert!(name.graphemes(true).count() <= NAME_LIMIT);
+        }
+        if let Ok(serde_json::Value::Object(object)) = serde_json::from_str(&text) {
+            let named = object
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|name| !name.trim().is_empty());
+            prop_assert_eq!(parsed.map(|name| name.is_some()), Ok(named));
         }
     }
 }

@@ -280,6 +280,29 @@ fn devcontainer_paths_outside_the_project_are_refused_and_logged()
         None
     );
     log.take_violation("DevcontainerProject::new");
+    // A path that begins with the root's components can still climb out of it with `..`.
+    let climbing = DevcontainerConfig::new(
+        EnvPath::new("/src/app/.devcontainer/../../../etc/devcontainer.json")?,
+        None,
+    );
+    assert_eq!(
+        DevcontainerProject::new(root.clone(), root.clone(), vec![climbing]),
+        None
+    );
+    log.take_violation("DevcontainerProject::new");
+    let inside = DevcontainerConfig::new(root.join(b".devcontainer.json")?, None);
+    let climbing_start = EnvPath::new("/src/app/a/../../../etc")?;
+    assert_eq!(
+        DevcontainerProject::new(root.clone(), climbing_start, vec![inside.clone()]),
+        None
+    );
+    log.take_violation("DevcontainerProject::new");
+    let parent_root = EnvPath::new("/src/app/..")?;
+    assert_eq!(
+        DevcontainerProject::new(parent_root.clone(), parent_root, vec![inside]),
+        None
+    );
+    log.take_violation("DevcontainerProject::new");
     // guru then opens the workspace folder itself.
     let workspace = EnvPath::new("/workspaces/app")?;
     assert_eq!(

@@ -397,14 +397,20 @@ in the file is the CLI's business.
 `devcontainer.json` is JSON with comments, and it allows trailing commas. `core::devcontainer`
 reads it in two steps (D8):
 
-1. A small pure function replaces a leading byte-order mark, `//` and `/* */` comments
-   outside strings, and commas before `]` or `}`, with spaces. Line breaks inside comments
-   stay where they are. So tokens on either side of a comment never join (`1/*x*/2`
-   stays two numbers, and an error), and `serde_json`'s line and column numbers stay those of
-   the file.
-2. `serde_json` parses the result, and a top-level string `name` is kept, cut at 60 grapheme
-   clusters (`unicode-segmentation`). A blank name is no name. The other values are skipped
-   without being stored.
+1. A leading byte-order mark is dropped, as guru drops it when it loads a file, so columns on
+   the first line are those guru shows. A small pure function then replaces `//` and `/* */`
+   comments outside strings, and trailing commas, with spaces. A trailing comma follows a
+   value and comes before `]` or `}`; a comma after `{`, `[`, `:`, or another comma stays, so
+   `{,}` is an error. A `//` comment ends at a line feed or a carriage return, as in the CLI's
+   parser. Line breaks inside comments stay where they are. So tokens on either side of a
+   comment never join (`1/*x*/2` stays two numbers, and an error), and `serde_json`'s line and
+   column numbers stay those of the file.
+2. `serde_json` parses the result, and a top-level string `name` is kept without the
+   whitespace around it, cut at 60 grapheme clusters (`unicode-segmentation`). A blank name is
+   no name. The other values, a `name` that is not a string included, are skipped without
+   being stored, and without recursion however deep they are. `serde_json` converts a number
+   before guru sees its type, so a `name` that is a number too large for a 64-bit float is a
+   syntax error; the configuration is shown without a name either way.
 
 `parse_config_name(text)` returns `Result<Option<String>, DevcontainerParseError>`. The file
 service logs an error and keeps the configuration without a name. The function is about 100
@@ -584,8 +590,11 @@ pub fn workspace_in_container(remote_folder: &EnvPath, root: &EnvPath, start: &E
 
 - `DevcontainerProject::new`:
   - `#[requires(!configs.is_empty(), "a devcontainer project has a configuration")]`
-  - `#[requires(covers(&root, &start), "the start directory is inside the project root")]`
-  - `#[requires(configs.iter().all(|c| covers(&root, &c.path)), "configurations are in root")]`
+  - ``#[requires(!has_parent_component(&root), "the project root has no `..` component")]``
+  - `#[requires(within(&root, &start), "the start directory is inside the project root")]`
+  - `#[requires(configs.iter().all(|c| within(&root, c.path())), "configurations are in root")]`
+  - `within` is `covers` and no `..` component: `covers` compares bytes, so
+    `/src/app/.devcontainer/../../../etc` would pass it alone.
   - In a release build it checks again, reports a failed check with `core::violation::report`,
     and returns `None`, so that no configuration outside the project is offered.
 - `workspace_in_container`:
@@ -666,11 +675,14 @@ The maintainer settled D1–D10 and approved every public item of
 *Tests:*
 
 - JSONC: comments in and out of strings, `//` inside a URL string, nested block comments (not
-  allowed in JSONC, so an error), trailing commas, a byte-order mark, a comment between two
-  numbers (an error, not one number), and an error's line and column after comments that span
-  lines.
-- Names: missing, not a string, longer than 60 grapheme clusters (including combining marks and
-  emoji), and in a file that does not parse.
+  allowed in JSONC, so an error), trailing commas, commas that follow no value (`{,}`, an
+  error), a `//` comment ended by a carriage return, a byte-order mark (and the error columns
+  after it), a comment between two numbers (an error, not one number), and an error's line and
+  column after comments that span lines.
+- Names: missing, not a string (deep arrays and objects, numbers too large for a float), blank,
+  with whitespace around them (sixty spaces before the text), longer than 60 grapheme clusters
+  (including combining marks and emoji), and in a file that does not parse.
+- Projects: a root, start, or configuration with a `..` component.
 - Workspace mapping: the root, a subdirectory, and a subdirectory that would leave the root.
 - Contract tests and release-contract cases.
 - The fuzz target `fuzz_devcontainer_json` in `tests/fuzz.rs`.
@@ -938,3 +950,4 @@ was checked against the code before the plan was changed.
 | 2026-12-27 | The maintainer settled D1–D9. Following the CLI (D2, D3), "Connect to existing devcontainer" is dropped: "Start devcontainer" reuses the project's container. Removed the survey of running containers, image matching, and their types, tests, and phase; R4 revised, R5 withdrawn, Q3 settled. Links point to the `completed/` folders. |
 | 2026-12-27 | The maintainer approved the public items of §5.7. Addressed the review of the same day (§15): canonical discovery, the ownership rule (D10, `FileStat::owner`), links and candidates, the gate before the question and the rule for keys typed earlier, answers from a busy file service, `"always"` inside a container, the picker's order and `<C-q>`, tab reuse decided at the end of a start, the subdirectory fallback, `parse_config_name`, and sanitized parts of the question. Added R11, R12, Q8, and Q9; refined D4, D5, D7, and D9. |
 | 2026-12-27 | The maintainer approved D10 and the public items the review changed or added. The plan is ready for P1. |
+| 2026-12-28 | P1 implemented, then corrected after its code review (`code_reviews/feature-devcontainer-detection.md`): names lose the whitespace around them before the cut, so they are never blank; paths with a `..` component are refused at `DevcontainerProject::new`; a comma that follows no value stays an error; a `name` that is not a string is skipped without being built; `//` comments end at a carriage return; and a byte-order mark is dropped before parsing (§5.3, §5.8, §8). |
