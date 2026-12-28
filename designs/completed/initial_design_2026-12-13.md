@@ -5,7 +5,7 @@
 | **Status** | Draft, revised after design review |
 | **Date** | 2026-12-13; revised 2026-12-14, 2026-12-16 (see [Appendix D](#appendix-d-revision-history)) |
 | **Covers** | Version 1.0 of the `guru` editor |
-| **Related documents** | [AGENTS.md](../AGENTS.md), [rust-instructions.md](../rust-instructions.md) |
+| **Related documents** | [AGENTS.md](../../AGENTS.md), [rust-instructions.md](../../rust-instructions.md) |
 
 ---
 
@@ -49,7 +49,7 @@
 
 ### 1.1 Purpose of this document
 
-This document turns the project overview in [AGENTS.md](../AGENTS.md) into a concrete design for
+This document turns the project overview in [AGENTS.md](../../AGENTS.md) into a concrete design for
 version 1.0 of `guru`. It records the decisions made so far, defines the architecture,
 subsystems, data models, and interfaces, and lays out a delivery plan.
 
@@ -2454,7 +2454,7 @@ resident memory are measured with a scripted terminal session (an ignored test i
 | Rendering tests | Draw into ratatui's `TestBackend` and compare with snapshots (`insta`). |
 | Service tests | Fake environments (in-memory file system, scripted processes), a fake language server, and a fake ACP agent built with the ACP SDK's agent role. |
 | Remote integration tests | An SSH server and a container started in CI; tests run the real SSH and container environments. |
-| Fuzzing | Every parser of outside input: the ex parser, pattern validator, key notation, file decoders, Git's porcelain output, error formats, undo files, recovery data, the state file, JSON-RPC messages, and configuration. Property tests over arbitrary and damaged input (`tests/fuzz.rs`), and undo and state files fed through the editor; the scheduled `fuzz` job runs them with many more cases (`designs/security_review_2026-12-25.md` §4). |
+| Fuzzing | Every parser of outside input: the ex parser, pattern validator, key notation, file decoders, Git's porcelain output, error formats, undo files, recovery data, the state file, JSON-RPC messages, and configuration. Property tests over arbitrary and damaged input (`tests/fuzz.rs`), and undo and state files fed through the editor; the scheduled `fuzz` job runs them with many more cases (`designs/completed/security_review_2026-12-25.md` §4). |
 | Benchmarks | See [§22](#22-performance). |
 
 All tests are hermetic and deterministic: no real network, API keys, or terminal; time-based
@@ -2800,6 +2800,6 @@ max_file_size_mib = 4096   # default: 1024
 | 2026-12-24 | M7 review. Bind mounts are verified before their host paths are used, and host writes need the container's user to be guru's ([§10.4](#104-devcontainer-environment)); `:Container up` needs a trusted folder; startup waits for the connections its names need; connections whose files are shown stay open ([§10.1](#101-the-environment-abstraction)). |
 | 2026-12-24 | M8 implementation. Decided D14's transport (`agent-client-protocol-schema` with guru's own JSON-RPC transport, after the spike found the SDK without message limits and bounded queues) and D24, resolved Q2 and Q12, and recorded the check of Antigravity's terms ([§16.1](#161-model), [§16.2](#162-where-agents-run), [§26](#26-risks)); the service and the core's messages, sign-in through a terminal, and prompts with context ([§16.3](#163-protocol-usage)); the pane as two windows with the header in the transcript's status line and questions as one-key prompts ([§16.4](#164-pane-layout-and-interaction)); write permissions, saves, review tab pages, and retried rejects ([§16.5](#165-reviewing-agent-changes)); limits and timeouts ([§16.6](#166-failure-handling)); the keys of `[agents.<name>]` ([§17.2](#172-structure)). |
 | 2026-12-25 | M8 review. Agents' requests are served only during a turn, at most 256 wait for the user, and the command queue keeps room for answers; permissions allow writes for edit calls and one command for execute calls; `session/load`'s replay is not shown again ([§16.3](#163-protocol-usage)); links to nothing count as outside the project, failed saves stay the agent's, new files get their directories, and clean starts are formatted ([§16.5](#165-reviewing-agent-changes)); environment values stay off command lines ([§16.2](#162-where-agents-run)). |
-| 2026-12-25 | M9 implementation. Resolved Q5 (versioned JSON) and Q6 (`undofile` on); recorded the undo file format, when undo files are written and read, their validation, and wall-clock undo times ([§5.4](#54-undo-tree)); the registers, marks, and lists in the state file, with their limits, times, and restoring ([§18](#18-persistent-state)). The M9.5 review of the security model is `designs/security_review_2026-12-25.md`. |
+| 2026-12-25 | M9 implementation. Resolved Q5 (versioned JSON) and Q6 (`undofile` on); recorded the undo file format, when undo files are written and read, their validation, and wall-clock undo times ([§5.4](#54-undo-tree)); the registers, marks, and lists in the state file, with their limits, times, and restoring ([§18](#18-persistent-state)). The M9.5 review of the security model is `designs/completed/security_review_2026-12-25.md`. |
 | 2026-12-25 | Renamed the project from `vied` to `guru`: the crate and its binary, the configuration, state, cache, and runtime directories (`$XDG_CONFIG_HOME/guru` and the others), a project's `.guru/` directory, the environment variables (`GURU_LOG`, `GURU_ASKPASS_SOCKET`, `GURU_ASKPASS_TOKEN`), and the undo files' magic number (`GURUUNDO`). Nothing was released under the old name, so nothing reads the old directories. |
 | 2026-12-27 | Revised D6 and NFR-8: guru supports Linux only (x86-64 and aarch64), and macOS is dropped; remote hosts can still be any POSIX system. The crate stops a build for another system with `compile_error!`; CI runs on Ubuntu only, and the release workflow builds the two Linux targets. Container bind mounts are always verified (no fallback for engines in a virtual machine, [§10.4](#104-devcontainer-environment)), the clipboard uses `arboard`'s X11 and Wayland selections ([§6.5](#65-registers-and-clipboard)), and the SSH control socket limit follows Linux's 108-byte socket paths ([§10.3](#103-ssh-environment)). |

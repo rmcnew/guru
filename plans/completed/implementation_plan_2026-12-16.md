@@ -4,8 +4,8 @@
 |---|---|
 | **Status** | Draft for maintainer review |
 | **Date** | 2026-12-16 |
-| **Implements** | [guru: Initial Design](../designs/initial_design_2026-12-13.md), revision of 2026-12-16 |
-| **Related documents** | [AGENTS.md](../AGENTS.md), [rust-instructions.md](../rust-instructions.md) |
+| **Implements** | [guru: Initial Design](../../designs/completed/initial_design_2026-12-13.md), revision of 2026-12-16 |
+| **Related documents** | [AGENTS.md](../../AGENTS.md), [rust-instructions.md](../../rust-instructions.md) |
 
 This plan breaks the roadmap in design §25 into ordered phases that can each be reviewed on
 their own. For each phase it lists the work, the tests that prove the work is done, and the
@@ -1547,8 +1547,8 @@ change it:
 - Exit criteria: each built-in format parses fixture output from its tool
   (`core::quickfix::format` tests), and stopping a job only cancels its task, which kills the
   process group (`stopping_a_background_job_kills_the_processes_it_started`).
-- The code review (`code_reviews/m4-quickfix-and-jobs.md`, 2026-12-23) led to these changes,
-  each with regression tests:
+- The code review (`code_reviews/completed/m4-quickfix-and-jobs.md`, 2026-12-23) led to these
+  changes, each with regression tests:
   - The rest of a command line after `|` is a frame (`global::LineRun`) once a command before
     it starts a write, a read of the window's file, a job, or a shell command: `:make | cnext`
     and `:cfdo %s/a/b/ | update | bdelete` run as in Vim. A command that failed while it
@@ -1903,8 +1903,8 @@ change it:
   changes from the approved copy (`trust/<hash>.toml`, read by the file service), as a unified
   diff in the output view before the question, which is modal; without the copy it shows the
   whole file, with why.
-- The code review (`code_reviews/m6-git-and-diff-mode.md`, 2026-12-24) led to these changes,
-  each with regression tests:
+- The code review (`code_reviews/completed/m6-git-and-diff-mode.md`, 2026-12-24) led to these
+  changes, each with regression tests:
   - `git` works on the repository found and no other: `CommandSpec::env_remove` (a new
     environment API) keeps `git rev-parse --local-env-vars` and the author and committer
     variables out of its environment, `GIT_CEILING_DIRECTORIES` stops it at the root's
@@ -2119,8 +2119,8 @@ chose. Notes on the implementation, recorded in the design where they change it:
   container (simpler, and the same in CI and in the devcontainer), runs Podman with Alpine and
   `registry.k8s.io/pause`, and runs `:Container up` with the Dev Containers CLI. The `remote`
   CI job runs them.
-- The code review (`code_reviews/m7-remote-environments.md`, 2026-12-24) led to these changes,
-  each with regression tests:
+- The code review (`code_reviews/completed/m7-remote-environments.md`, 2026-12-24) led to these
+  changes, each with regression tests:
   - Password prompts (C-1, L-3): keys typed at a prompt go to it whatever else is open (the
     picker, the output view, `:s///c`), a prompt waits for those to close, keys typed while it
     waits for the clipboard stay with it, and its text is zeroized at shutdown.
@@ -2356,8 +2356,8 @@ credentials. Notes on the implementation, recorded in the design where they chan
   in a pseudo-terminal (`tests/pty.rs`), a fake agent written in POSIX `sh` that writes a file
   and runs a command that writes another, with the turn accepted in one test and rejected in
   the other, where the command's file keeps its change.
-- The code review (`code_reviews/m8-ai-agent-pane.md`, 2026-12-25) led to these changes, each
-  with regression tests:
+- The code review (`code_reviews/completed/m8-ai-agent-pane.md`, 2026-12-25) led to these
+  changes, each with regression tests:
   - Paths (C-1): a link to a file that does not exist counts as outside the project, since
     writing it would create its target wherever it leads; `acp::place` lists the directory of
     the first name that does not resolve.
@@ -2573,8 +2573,8 @@ design where they change it:
   of every named action. `:version` shows the platform, the build (release builds say their
   contracts are compiled out), the built-in grammars, and the configuration file and state
   directory.
-- Hardening (M9.5): `designs/security_review_2026-12-25.md` ties every threat of design §21,
-  every resolution G19–G29, and what M9 adds to tests or documented mitigations. The fuzz
+- Hardening (M9.5): `designs/completed/security_review_2026-12-25.md` ties every threat of design
+  §21, every resolution G19–G29, and what M9 adds to tests or documented mitigations. The fuzz
   targets (`tests/fuzz.rs`, design §23) found three problems in crafted undo and state files,
   all fixed: an overflow in placing the cursor after undo, an overflow in the line numbers of
   `:marks`, `:jumps`, and `:changes`, and kept block registers of any width.
@@ -2764,7 +2764,7 @@ design document (or in `AGENTS.md`, where noted).
 | G7 | Error formats are single regex patterns (D30), but Python tracebacks span several lines. | Resolved 2026-12-22: optional continuation patterns that attach following lines to the current entry (design §15). | M4.2 |
 | G8 | The check whether the owner of recovery data is alive is not specified, and a process-ID check gives wrong answers when IDs are reused, which happens often in containers. | The owner holds an advisory lock (`flock`) on a lock file in the recovery directory, which the kernel releases when the process dies, even by SIGKILL. The process ID and host name are kept as information. | M1.12 |
 | G9 | Release builds must never panic on a contract violation, but Cargo cannot enable `contracts/override_log` for release builds only: a crate feature is switched on by `--all-features`, and a dependency under `[target.'cfg(not(debug_assertions))'.dependencies]` is ignored in release builds (verified). A plain `cargo install guru` would therefore panic on a violation (verified: exit status 101). | Resolved 2026-12-16 (design D34): `Cargo.toml` declares `contracts` with `override_debug`, so contracts panic in debug and test builds and are compiled out of every release build, however it is built (verified, including a plain `cargo install` and builds that also enable `override_log`). `override_log` and the `log` dependency are dropped; boundaries that could crash or corrupt data check in their bodies (design §5.3). | — |
-| G10 | The devcontainer had no container engine, SSH server, language servers, Node.js, devcontainer CLI, or terminal multiplexer, which M5, M7, and M8 testing needs. | Resolved 2026-12-16: the devcontainer image ([`.devcontainer/Containerfile`](../.devcontainer/Containerfile)) adds Podman (nested, in a privileged devcontainer), OpenSSH server, rust-analyzer, clangd, gopls, Node.js with the devcontainer CLI, and Zellij. | — |
+| G10 | The devcontainer had no container engine, SSH server, language servers, Node.js, devcontainer CLI, or terminal multiplexer, which M5, M7, and M8 testing needs. | Resolved 2026-12-16: the devcontainer image ([`.devcontainer/Containerfile`](../../.devcontainer/Containerfile)) adds Podman (nested, in a privileged devcontainer), OpenSSH server, rust-analyzer, clangd, gopls, Node.js with the devcontainer CLI, and Zellij. | — |
 | G11 | Crates needed by this plan but not in design §24.2: a pseudo-terminal test crate (A9), a benchmark crate (design §22), a shell-quoting crate (M2.10), `zeroize` (M7.3), and a `notify` debouncer if one is used instead of debouncing in the service. | Approve them in batches B1–B3 and B7, then add them to design §24.2. | M0.2, M1.1, M2.10, M7.3 |
 | G12 | `format_on_save` appears in design Appendix B but not in design §11, and the buffer can change while the server formats it. | Format before writing, with a timeout. Apply the edits only if the buffer's revision has not changed since the request; otherwise, and on failure or timeout, save unformatted and show a message. | M5.7 |
 | G13 | Design §9.2 does not say on which thread highlight queries run, and complex queries or injections could stall a frame. | While building the view, over visible ranges, cached per window and revision, with a match limit and a time budget; when either runs out, use the previous spans or plain text and let the syntax worker finish. Move the work to the worker if NFR-1 is missed. | M3.3 |
@@ -2801,15 +2801,15 @@ design document (or in `AGENTS.md`, where noted).
 | 2026-12-22 | M4 implemented. Recorded the M4 decisions as taken (§3.4): D30, G7, and G6 with `:Job view` (G6 and G7 resolved in §17); added implementation notes to M4, and closed the M3 note on `:Pick quickfix` and `<C-q>`. |
 | 2026-12-22 | M4: location lists, `:cdo`, and `:grep`/`:make` inside `:g`, `:normal`, and `:cdo` changed to match Vim; updated the M4 notes. |
 | 2026-12-22 | M4: shell commands inside `:g` and `:normal`, the "Press ENTER" prompt, and "shell returned N" changed to match Vim; updated the M2 note on shell commands. |
-| 2026-12-23 | M4: fixed the code review findings (`code_reviews/m4-quickfix-and-jobs.md`) and recorded the changes and two agreed Vim deviations in the M4 notes. |
+| 2026-12-23 | M4: fixed the code review findings (`code_reviews/completed/m4-quickfix-and-jobs.md`) and recorded the changes and two agreed Vim deviations in the M4 notes. |
 | 2026-12-23 | M5 implemented. Approved B5 with `lsp-types` alone and recorded D19 (own transport), A8, G12, G16, G20, G21, G29, and Q10 as decided (§3.3, §3.4); added implementation notes and the spike's results to M5, and the `lsp-servers` CI job (§3.5). |
 | 2026-12-23 | M6 implemented. Approved B6 (§3.3) and recorded D18 and D22 as decided (§3.4); added implementation notes and the spike's (S8) results to M6. |
-| 2026-12-24 | M6: fixed the code review findings (`code_reviews/m6-git-and-diff-mode.md`) and recorded the changes, and the two findings where guru already matches Vim, in the M6 notes. |
+| 2026-12-24 | M6: fixed the code review findings (`code_reviews/completed/m6-git-and-diff-mode.md`) and recorded the changes, and the two findings where guru already matches Vim, in the M6 notes. |
 | 2026-12-24 | M1.11: fixed two races in `LocalEnv`'s safe write, found through a flaky conformance test: a chunk still being written when an in-place write failed or was cancelled could land after the original was restored, and a write cancelled while its temporary file was being made left the file. |
 | 2026-12-24 | M7 implemented. Approved B7 (§3.3) and recorded Q1, Q3, G22 (with `rustix`), G23, and G24 as decided (§3.4); added implementation notes to M7. |
-| 2026-12-24 | M7: fixed the code review findings (`code_reviews/m7-remote-environments.md`) and recorded the changes, with the two decided with the user (mount verification, trust for `:Container up`), in the M7 notes. |
+| 2026-12-24 | M7: fixed the code review findings (`code_reviews/completed/m7-remote-environments.md`) and recorded the changes, with the two decided with the user (mount verification, trust for `:Container up`), in the M7 notes. |
 | 2026-12-24 | M8 implemented. Approved B8 (§3.3) and recorded D14's transport, D24, Q2, Q12, and the Antigravity terms as decided (§3.4); added implementation notes, the spike's (S7) results, and the preset verification checklist to M8. |
-| 2026-12-25 | M8: fixed the code review findings (`code_reviews/m8-ai-agent-pane.md`) and recorded the changes in the M8 notes, with `:Agent restart` of a running agent, which the service refused. |
-| 2026-12-25 | M9 implemented. Recorded Q5 and Q6 as decided (§3.4) and the fuzzing and release jobs (§3.5); added implementation notes and the NFR measurements to M9. The security review is `designs/security_review_2026-12-25.md`. |
+| 2026-12-25 | M8: fixed the code review findings (`code_reviews/completed/m8-ai-agent-pane.md`) and recorded the changes in the M8 notes, with `:Agent restart` of a running agent, which the service refused. |
+| 2026-12-25 | M9 implemented. Recorded Q5 and Q6 as decided (§3.4) and the fuzzing and release jobs (§3.5); added implementation notes and the NFR measurements to M9. The security review is `designs/completed/security_review_2026-12-25.md`. |
 | 2026-12-25 | Renamed the project from `vied` to `guru` throughout, before the 1.0 release (see the design's revision history). |
 | 2026-12-27 | Dropped macOS (design D6 and NFR-8 revised): guru supports Linux only, CI runs on Ubuntu only, and `release.yml` builds the two Linux targets. The macOS mentions in the M0, M1, M6, M7, and M9 entries and in §3.5 and §17 record the work as it was planned and done. |

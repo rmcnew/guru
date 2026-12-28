@@ -102,6 +102,9 @@ pub enum Error {
     /// `git` gave no answer, or one guru cannot read.
     #[error(transparent)]
     Git(#[from] crate::core::git::GitError),
+    /// A `devcontainer.json` could not be read.
+    #[error(transparent)]
+    Devcontainer(#[from] crate::core::devcontainer::DevcontainerParseError),
 }
 
 #[cfg(test)]

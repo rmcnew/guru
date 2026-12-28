@@ -13,7 +13,8 @@
 //! (search patterns), key notation (mappings and the configuration), the file decoders (file
 //! contents), Git's porcelain output, error formats (`:grep` and `:make` output), undo files,
 //! recovery journals and snapshots, the state file, JSON-RPC messages (language servers and
-//! agents), and the configuration file (a trusted project's `.guru/config.toml`).
+//! agents), the configuration file (a trusted project's `.guru/config.toml`), and
+//! `devcontainer.json` files (any project's).
 
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ use proptest::prelude::*;
 use proptest::sample::Index;
 
 use guru::core::buffer::Encoding;
+use guru::core::devcontainer::{NAME_LIMIT, parse_config_name};
 use guru::core::event::JournalRecord;
 use guru::core::git::{conflict_marker, parse_blame, parse_status};
 use guru::core::keymap::{NotationContext, format_keys, parse_keys, parse_map_keys};
@@ -132,6 +134,19 @@ fn text_of(alphabet: &'static str, max: usize) -> impl Strategy<Value = String> 
     proptest::collection::vec(pick, 0..max).prop_map(|chars| chars.into_iter().collect())
 }
 
+/// A `devcontainer.json` whose name has up to twice [`NAME_LIMIT`] spaces on either side, so
+/// that the spaces alone can fill the limit, around text that is often blank too.
+fn padded_name_json() -> impl Strategy<Value = Vec<u8>> {
+    let pad = 0..NAME_LIMIT * 2;
+    let text = text_of(" \t\u{3000}xé\u{301}", NAME_LIMIT * 2);
+    (pad.clone(), text, pad).prop_map(|(before, text, after)| {
+        let name = format!("{}{text}{}", " ".repeat(before), " ".repeat(after));
+        serde_json::json!({ "name": name, "image": "x" })
+            .to_string()
+            .into_bytes()
+    })
+}
+
 // ------------------------------------------------------------------------------------------
 // Seeds: valid inputs for the targets that damage them.
 // ------------------------------------------------------------------------------------------
@@ -173,6 +188,16 @@ command = "claude-agent-acp"
 [grep]
 error_formats = ["gcc"]
 "#;
+
+const DEVCONTAINER: &str = "\u{FEFF}// The project's container
+{
+    \"name\": \"Rust \\\"stable\\\" é\", /* shown in the question */
+    \"image\": \"mcr.microsoft.com/devcontainers/rust:1\",
+    \"features\": { \"ghcr.io/devcontainers/features/node:1\": {}, },
+    \"postCreateCommand\": \"cargo build // not a comment\",
+    \"customizations\": { \"vscode\": { \"extensions\": [\"rust-lang.rust-analyzer\",] } },
+}
+";
 
 /// A branched undo tree, encoded as an undo file, and the text of its current state.
 fn undo_seed() -> Result<(Vec<u8>, Text), Box<dyn std::error::Error>> {
@@ -231,6 +256,8 @@ fn the_seeds_are_valid() -> Result<(), Box<dyn std::error::Error>> {
     guru::lsp::jsonrpc::Message::parse(RPC)?;
     let (_, errors) = guru::config::parse(std::str::from_utf8(CONFIG)?, "config.toml");
     assert_eq!(errors, []);
+    let name = parse_config_name(DEVCONTAINER)?;
+    assert_eq!(name.as_deref(), Some("Rust \"stable\" é"));
     Ok(())
 }
 
@@ -439,5 +466,35 @@ proptest! {
     fn fuzz_configuration(file in damaged(CONFIG.to_vec(), 10)) {
         let text = String::from_utf8_lossy(&file);
         let _ = guru::config::parse(&text, "config.toml");
+    }
+
+    /// `devcontainer.json`, which discovery reads in any project before it is trusted: a name,
+    /// if read, is never blank, has no whitespace around it, and is never longer than the
+    /// limit. Plain JSON is JSON with comments, so an object that `serde_json` reads always
+    /// parses, with a name exactly when its `name` is a string that is not blank.
+    #[test]
+    fn fuzz_devcontainer_json(
+        file in prop_oneof![
+            text_of("{}[]\",:/*\\ \n\r\tname01e\u{FEFF}\u{301}", 160)
+                .prop_map(String::into_bytes),
+            damaged(DEVCONTAINER.as_bytes().to_vec(), 10),
+            padded_name_json(),
+        ]
+    ) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let text = String::from_utf8_lossy(&file);
+        let parsed = parse_config_name(&text);
+        if let Ok(Some(name)) = &parsed {
+            prop_assert!(!name.is_empty());
+            prop_assert_eq!(name.trim(), name.as_str());
+            prop_assert!(name.graphemes(true).count() <= NAME_LIMIT);
+        }
+        if let Ok(serde_json::Value::Object(object)) = serde_json::from_str(&text) {
+            let named = object
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|name| !name.trim().is_empty());
+            prop_assert_eq!(parsed.map(|name| name.is_some()), Ok(named));
+        }
     }
 }

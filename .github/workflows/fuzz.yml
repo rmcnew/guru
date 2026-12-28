@@ -3,7 +3,7 @@ name: Fuzz
 # The fuzz targets (tests/fuzz.rs, plan M9.5) run with proptest's 256 cases in every build; this
 # job runs them with many more, and the editor-level targets that feed damaged undo and state
 # files through the whole editor. It needs no nightly toolchain or extra dependency (see
-# designs/security_review_2026-12-25.md §4).
+# designs/completed/security_review_2026-12-25.md §4).
 
 on:
   schedule:

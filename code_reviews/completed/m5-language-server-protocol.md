@@ -2,8 +2,8 @@
 
 - **Commit Reviewed:** `bd0d272dc48ef9fbac0146d6f4a1dfced17d9859754bf43735739d4b02f1d17a` (`M5 'Language server protocol' implementation`) on branch `m5-language-server-protocol` (82 files changed: +14,275 / −136 lines)
 - **Reference Specifications:**
-  - [implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/implementation_plan_2026-12-16.md) (§9 Phases M5.0–M5.8, §17 D19/D29/A8/Q10/G12/G16/G20/G21/G28/G29)
-  - [initial_design_2026-12-13.md](file:///workspaces/guru/designs/initial_design_2026-12-13.md) (§5.3, §8.2, §11, §17.1–§17.3, §18–§20)
+  - [implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/completed/implementation_plan_2026-12-16.md) (§9 Phases M5.0–M5.8, §17 D19/D29/A8/Q10/G12/G16/G20/G21/G28/G29)
+  - [initial_design_2026-12-13.md](file:///workspaces/guru/designs/completed/initial_design_2026-12-13.md) (§5.3, §8.2, §11, §17.1–§17.3, §18–§20)
   - [AGENTS.md](file:///workspaces/guru/AGENTS.md) and [rust-instructions.md](file:///workspaces/guru/rust-instructions.md)
 
 ---
@@ -54,7 +54,7 @@ Line-by-line inspection of all 82 changed and added files uncovered **2 Critical
 > 1. `tests/env_conformance.rs::local_read_only_follows_the_users_write_access` ([env_conformance.rs](file:///workspaces/guru/tests/env_conformance.rs#L153)) failed (`left: true, right: false`) because the review sandbox runs as `uid 0` while bind-mounting `/etc/hosts` read-only (`EROFS`), whereas the M0 test expects `root` to have `W_OK` write permission on `/etc/hosts`. All 7 other `env_conformance` tests pass, and `env_conformance.rs` was not modified in M5.
 > 2. Plain `cargo audit` cannot acquire `/root/.cargo/advisory-db.lock` in the read-only/no-network sandbox; running `cargo audit --no-fetch --stale` against a temporary `/tmp` copy of `/root/.cargo/advisory-db` (1,683 advisories) scanned all 341 dependencies in `Cargo.lock` and reported **0 vulnerabilities**.
 
-### 2.2 Milestone M5 Phase Coverage ([implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/implementation_plan_2026-12-16.md) §9)
+### 2.2 Milestone M5 Phase Coverage ([implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/completed/implementation_plan_2026-12-16.md) §9)
 
 | Phase | Scope | Status & Review Assessment |
 |-------|-------|----------------------------|
@@ -248,7 +248,7 @@ Line-by-line inspection of all 82 changed and added files uncovered **2 Critical
   - [src/core/editor/lsp_complete.rs](file:///workspaces/guru/src/core/editor/lsp_complete.rs#L338-L386) and [src/core/editor/lsp_complete.rs](file:///workspaces/guru/src/core/editor/lsp_complete.rs#L475-L491) (`Editor::completion_answered`, `Editor::lsp_additional_edits`)
 - **Problem:**
   1. **Completion popup closes on the first typed character instead of filtering as the user types:**
-     Plan M5.6 ([implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/implementation_plan_2026-12-16.md#L1742)), design §11.5, and [lsp_complete.rs](file:///workspaces/guru/src/core/editor/lsp_complete.rs#L4-L7) all specify that trigger-character completion opens unselected and *"items [are] filtered as the user types"*. However, once `completion_answered` sets `session.completion = Some(...)`, typing **any** character (e.g. typing `p` after `v.` opens the menu) enters `completion_key`, hits:
+     Plan M5.6 ([implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/completed/implementation_plan_2026-12-16.md#L1742)), design §11.5, and [lsp_complete.rs](file:///workspaces/guru/src/core/editor/lsp_complete.rs#L4-L7) all specify that trigger-character completion opens unselected and *"items [are] filtered as the user types"*. However, once `completion_answered` sets `session.completion = Some(...)`, typing **any** character (e.g. typing `p` after `v.` opens the menu) enters `completion_key`, hits:
      ```rust
      _ => {
          self.end_completion();

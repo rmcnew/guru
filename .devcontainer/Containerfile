@@ -1,5 +1,5 @@
 # Development image for guru: the Rust base image plus the tools that the integration tests
-# and manual checks in plans/implementation_plan_2026-12-16.md need.
+# and manual checks in plans/completed/implementation_plan_2026-12-16.md need.
 FROM ghcr.io/canonical/ubuntu-26.04-rust-1.97-devcontainer:latest
 
 # Packages that the base image also has are named here too, so that the tests keep working if

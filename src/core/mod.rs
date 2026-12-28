@@ -7,6 +7,7 @@
 pub mod agent;
 pub mod buffer;
 pub mod clock;
+pub mod devcontainer;
 pub mod diff;
 pub mod edit;
 pub mod editor;

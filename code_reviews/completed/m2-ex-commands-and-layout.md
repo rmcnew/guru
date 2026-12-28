@@ -3,8 +3,8 @@
 - **Commit Reviewed:** `be772839323bd14dfbc55db57f0944e422932b7` (`M2 'ex commands and layout' implementation`)
 - **Branch:** `m2-ex-commands-and-layout` (142 files changed, +39,886 / −1,580 lines)
 - **Reference Specifications:**
-  - [implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/implementation_plan_2026-12-16.md) (§6, Phases M2.1–M2.11)
-  - [initial_design_2026-12-13.md](file:///workspaces/guru/designs/initial_design_2026-12-13.md) (§5.7, §6.2, §7.4–§7.8, §17–§18)
+  - [implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/completed/implementation_plan_2026-12-16.md) (§6, Phases M2.1–M2.11)
+  - [initial_design_2026-12-13.md](file:///workspaces/guru/designs/completed/initial_design_2026-12-13.md) (§5.7, §6.2, §7.4–§7.8, §17–§18)
   - [AGENTS.md](file:///workspaces/guru/AGENTS.md) and [rust-instructions.md](file:///workspaces/guru/rust-instructions.md)
 
 ---
@@ -51,7 +51,7 @@ However, deep code review uncovered **3 Critical**, **7 High**, **12 Medium**, a
 | Release-mode contract fallback suite | `cargo test --release --locked --test release_contracts` | **PASS** (5 tests) |
 | `unsafe` audit | Repository-wide scan for `unsafe` | **PASS** (0 occurrences) |
 
-### 2.2 Milestone M2 Phase Coverage ([implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/implementation_plan_2026-12-16.md) §6)
+### 2.2 Milestone M2 Phase Coverage ([implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/completed/implementation_plan_2026-12-16.md) §6)
 
 | Phase | Scope | Status & Review Assessment |
 |-------|-------|----------------------------|

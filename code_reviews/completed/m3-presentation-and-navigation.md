@@ -3,8 +3,8 @@
 - **Commit Reviewed:** `23766b8e59f4c6f29527abda90048be48f76d620c8c61f2779733bb82c5178e5` (`M3 'Presentation and navigation' implementation`)
 - **Branch:** `m3-presentation-and-navigation` (155 files changed, +22,272 / −568 lines)
 - **Reference Specifications:**
-  - [implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/implementation_plan_2026-12-16.md) (§3, §7 Phases M3.0–M3.8, §17)
-  - [initial_design_2026-12-13.md](file:///workspaces/guru/designs/initial_design_2026-12-13.md) (§6–§9, §14, §17–§25)
+  - [implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/completed/implementation_plan_2026-12-16.md) (§3, §7 Phases M3.0–M3.8, §17)
+  - [initial_design_2026-12-13.md](file:///workspaces/guru/designs/completed/initial_design_2026-12-13.md) (§6–§9, §14, §17–§25)
   - [AGENTS.md](file:///workspaces/guru/AGENTS.md) and [rust-instructions.md](file:///workspaces/guru/rust-instructions.md)
 
 ---
@@ -55,7 +55,7 @@ Deep review of all 155 changed files uncovered **1 Critical**, **4 High**, **6 M
 > 1. `tests/env_conformance.rs::local_read_only_follows_the_users_write_access` ([env_conformance.rs](file:///workspaces/guru/tests/env_conformance.rs#L153)) failed with `assertion left == right failed: left: true, right: false` because the review sandbox runs as `uid 0` while bind-mounting `/etc/hosts` read-only (`EROFS`), violating the M0 test's assumption that `root` has `W_OK` write permission on `/etc/hosts`. All 7 other `env_conformance` tests pass, and `env_conformance.rs` was untouched by M3.
 > 2. Plain `cargo audit` exited with `error: couldn't fetch advisory database: I/O operation failed: failed to obtain lock file '/root/.cargo/advisory-db.lock' -> attempted to take an exclusive lock on a read-only path` because `/root/.cargo` is mounted read-only with network disabled in the sandbox. Running `cargo audit --no-fetch --stale` against a `/tmp` copy of `/root/.cargo/advisory-db` (dated 2026-12-22, 1,673 advisories) scanned all 337 crate dependencies in `Cargo.lock` and reported **0 vulnerabilities**.
 
-### 2.2 Milestone M3 Phase Coverage ([implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/implementation_plan_2026-12-16.md) §7)
+### 2.2 Milestone M3 Phase Coverage ([implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/completed/implementation_plan_2026-12-16.md) §7)
 
 | Phase | Scope | Status & Review Assessment |
 |-------|-------|----------------------------|
@@ -68,7 +68,7 @@ Deep review of all 155 changed files uncovered **1 Critical**, **4 High**, **6 M
 | **M3.6** | SGR mouse capture gated by `'mouse'`, click cursor placement & window focus, Visual drag, split/status-line border drag, wheel scrolling, Shift passthrough | Clean hit-testing and separator drag; `<C-o>` (`Mode::InsertNormal`) click/drag violates `nomodifiable` and leaks `InsertSession` (**H-1**), and `mouse_active()` / `handle_mouse()` disagree on picker, prompts, `c`, and `r` (**M-4**). |
 | **M3.7** | File tree (`:Tree [toggle\|focus\|close\|reveal]`, `fixed_width` panel), lazy `ListTree` with nested `.gitignore`, `notify` watches, create/rename/delete/copy with buffer tracking | Critical missing `return` on failed `TreeOperationDone` + missing crash-recovery migration on rename (**C-1**), current-buffer `:Tree` open triggers reload / `E37` (**H-2**), `:e`/`:b`/`<C-^>`/`<C-o>` hijack `[Tree]` window (**M-3**), and minor `Frame::equalize` `fixed_width` math (**L-2**). |
 | **M3.8** | Dedicated-thread `nucleo-matcher` picker (`:Pick files\|buffers\|recent\|grep\|commands\|help`), streaming `ignore::WalkParallel` / `rg` / `fd` / `find` / `grep`, syntax-highlighted preview, skip-list `recent_files` filtering | Excellent streaming cancellation, skip-list filtering, and `<50 ms` 100k-file benchmark; picking current file triggers reload / `E37` and wrong-buffer jump under `nohidden` (**H-2**), and fallback `grep -r` lacks `-D skip` for FIFOs/devices (**M-2**). |
-| **Exit Criteria** | NFR-1 (`p99 < 5 ms` typing on highlighted 1M-line file), `<50 ms` first picker results on 100k files, all 20 grammars highlighted, full mouse/tree/picker workflows | Benchmarks recorded in [implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/implementation_plan_2026-12-16.md#L1217-L1242) (`p99 = 1.66 ms` on 1M-line file; `24.6 ms` first 100k-file picker results) and exercised by [benches/baseline.rs](file:///workspaces/guru/benches/baseline.rs) and [tests/pty.rs](file:///workspaces/guru/tests/pty.rs). |
+| **Exit Criteria** | NFR-1 (`p99 < 5 ms` typing on highlighted 1M-line file), `<50 ms` first picker results on 100k files, all 20 grammars highlighted, full mouse/tree/picker workflows | Benchmarks recorded in [implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/completed/implementation_plan_2026-12-16.md#L1217-L1242) (`p99 = 1.66 ms` on 1M-line file; `24.6 ms` first 100k-file picker results) and exercised by [benches/baseline.rs](file:///workspaces/guru/benches/baseline.rs) and [tests/pty.rs](file:///workspaces/guru/tests/pty.rs). |
 
 ---
 
@@ -282,7 +282,7 @@ Deep review of all 155 changed files uncovered **1 Critical**, **4 High**, **6 M
   - [src/ui/sanitize.rs](file:///workspaces/guru/src/ui/sanitize.rs)
 - **Problem:**
   1. **Unicode `Cf` BiDi override spoofing in terminal title:**
-     [implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/implementation_plan_2026-12-16.md#L121-L133) §3.1 #9 & §3.2 explicitly require that all external text — *including the terminal title* — pass through `ui::sanitize`, and design `G15` requires bidirectional controls (`U+202A..=U+202E`, `U+2066..=U+2069`) to be neutralized so crafted filenames cannot spoof extensions (Trojan Source, e.g. `invoice\u{202E}txt.sh` rendering as `invoicesh.txt` in the terminal title bar). Currently, `Editor::title` and `Chrome::clean_title` use `c.is_control()`, which only strips Unicode `Cc` (C0, DEL, C1) and passes Unicode `Cf` format/BiDi characters raw into `\x1b]2;...\x07`.
+     [implementation_plan_2026-12-16.md](file:///workspaces/guru/plans/completed/implementation_plan_2026-12-16.md#L121-L133) §3.1 #9 & §3.2 explicitly require that all external text — *including the terminal title* — pass through `ui::sanitize`, and design `G15` requires bidirectional controls (`U+202A..=U+202E`, `U+2066..=U+2069`) to be neutralized so crafted filenames cannot spoof extensions (Trojan Source, e.g. `invoice\u{202E}txt.sh` rendering as `invoicesh.txt` in the terminal title bar). Currently, `Editor::title` and `Chrome::clean_title` use `c.is_control()`, which only strips Unicode `Cc` (C0, DEL, C1) and passes Unicode `Cf` format/BiDi characters raw into `\x1b]2;...\x07`.
   2. **Mid-grapheme slicing and `room < 3` overflow in `truncate_middle`:**
      `truncate_middle` iterates by `char` (`text.chars()`) rather than extended grapheme clusters (`unicode_segmentation::UnicodeSegmentation::graphemes`, [AGENTS.md](file:///workspaces/guru/AGENTS.md) §10), so truncating a filename containing combining accents (`e\u{0301}`) or ZWJ emoji sequences (`👨‍👩‍👧‍👦`) splits the cluster across `"..."` (leaving orphaned combining marks attached to `.`). Also, when `room` is `1` or `2` (narrow terminal with low `'titlelen'`) and `total > room`, `truncate_middle` returns `"..."` (3 columns wide, exceeding `room`).
 - **Recommended Fix:**
@@ -354,7 +354,7 @@ Deep review of all 155 changed files uncovered **1 Critical**, **4 High**, **6 M
 
 - **Locations:**
   - [src/core/editor/syntax.rs](file:///workspaces/guru/src/core/editor/syntax.rs#L422-L445) (`Editor::presentation_loaded`)
-  - [designs/initial_design_2026-12-13.md](file:///workspaces/guru/designs/initial_design_2026-12-13.md#L1985-L1988) (§17.3 Hot reload)
+  - [designs/completed/initial_design_2026-12-13.md](file:///workspaces/guru/designs/completed/initial_design_2026-12-13.md#L1985-L1988) (§17.3 Hot reload)
 - **Problem:**
   1. In `Editor::presentation_loaded`:
      ```rust
@@ -370,7 +370,7 @@ Deep review of all 155 changed files uncovered **1 Critical**, **4 High**, **6 M
      ```
      - **Changing `[syntax]` (`max_file_mib`, `max_line_bytes`, `parse_timeout_ms`) has no effect on open buffers** on `:Config reload`, because `languages_changed` is `false` even when `presentation.limits != self.presentation.limits`! A buffer previously disabled as `SyntaxOff::TooLarge` or `LineTooLong` stays unhighlighted after raising the limit (and an over-limit buffer keeps its active syntax tree after lowering the limit).
      - **Newly added `[languages.<name>]` extensions/patterns are not detected on open `filetype=""` buffers:** `restart_syntax(buffer)` only re-looks-up `buf.options().filetype` (which is still `""` for a file whose extension had no rule before `:Config reload`) without calling `detect_filetype_if_unset(buffer)`.
-  2. **Design doc drift:** [designs/initial_design_2026-12-13.md](file:///workspaces/guru/designs/initial_design_2026-12-13.md#L1985-L1988) §17.3 still states that `:Config reload` applies only `[editor]`, `leader`, and `[keymap.*]` (*"The other sections apply when guru starts"*), whereas M3 reloads `[languages]`, `[syntax]`, `[theme]`, and `[statusline]` live.
+  2. **Design doc drift:** [designs/completed/initial_design_2026-12-13.md](file:///workspaces/guru/designs/completed/initial_design_2026-12-13.md#L1985-L1988) §17.3 still states that `:Config reload` applies only `[editor]`, `leader`, and `[keymap.*]` (*"The other sections apply when guru starts"*), whereas M3 reloads `[languages]`, `[syntax]`, `[theme]`, and `[statusline]` live.
 - **Recommended Fix:**
   Check `let syntax_changed = presentation.languages != self.presentation.languages || presentation.limits != self.presentation.limits;`, run `self.detect_filetype_if_unset(buffer)` before `self.restart_syntax(buffer)` when `languages_changed` is `true`, and update §17.3 of `initial_design_2026-12-13.md` to list `[languages]`, `[syntax]`, `[theme]`, and `[statusline]`.
 
