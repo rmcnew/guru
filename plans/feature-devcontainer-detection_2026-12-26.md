@@ -397,13 +397,14 @@ in the file is the CLI's business.
 `devcontainer.json` is JSON with comments, and it allows trailing commas. `core::devcontainer`
 reads it in two steps (D8):
 
-1. A small pure function drops a leading byte-order mark, then replaces `//` and `/* */`
-   comments outside strings, and commas before `]` or `}`, with spaces. Line breaks inside
-   comments stay where they are. So tokens on either side of a comment never join (`1/*x*/2`
+1. A small pure function replaces a leading byte-order mark, `//` and `/* */` comments
+   outside strings, and commas before `]` or `}`, with spaces. Line breaks inside comments
+   stay where they are. So tokens on either side of a comment never join (`1/*x*/2`
    stays two numbers, and an error), and `serde_json`'s line and column numbers stay those of
    the file.
 2. `serde_json` parses the result, and a top-level string `name` is kept, cut at 60 grapheme
-   clusters (`unicode-segmentation`).
+   clusters (`unicode-segmentation`). A blank name is no name. The other values are skipped
+   without being stored.
 
 `parse_config_name(text)` returns `Result<Option<String>, DevcontainerParseError>`. The file
 service logs an error and keeps the configuration without a name. The function is about 100
@@ -585,6 +586,8 @@ pub fn workspace_in_container(remote_folder: &EnvPath, root: &EnvPath, start: &E
   - `#[requires(!configs.is_empty(), "a devcontainer project has a configuration")]`
   - `#[requires(covers(&root, &start), "the start directory is inside the project root")]`
   - `#[requires(configs.iter().all(|c| covers(&root, &c.path)), "configurations are in root")]`
+  - In a release build it checks again, reports a failed check with `core::violation::report`,
+    and returns `None`, so that no configuration outside the project is offered.
 - `workspace_in_container`:
   `#[requires(covers(root, start), "the start directory is inside the project root")]`. In a
   release build the body repeats the check, reports it with `core::violation::report`, and

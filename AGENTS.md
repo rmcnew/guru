@@ -183,7 +183,9 @@ The layout follows `rust-instructions.md` and design §24.1:
   POSIX wrapper in `env/posix.rs` and the bind-mount host paths in `env/hostpath.rs`); the
   registry that makes them on demand, the remote service, and the askpass helper's server
   are in `app/` (`app/registry.rs`, `app/remote.rs`, `app/askpass.rs`), and the pure side
-  (connection states and messages) is `core/remote.rs`. The pure side of LSP
+  (connection states and messages) is `core/remote.rs`. The pure side of devcontainer
+  detection (a configuration's name, read from JSON with comments, and where a started
+  devcontainer opens) is `core/devcontainer.rs`. The pure side of LSP
   (positions, document synchronization, diagnostics, server configuration, and the messages
   between core and service) is `core/lsp/`, and project trust is `core/trust.rs`; likewise the
   pure side of Git (the parsers of `git`'s output and the messages) is `core/git/`, and the

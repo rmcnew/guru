@@ -13,7 +13,8 @@
 //! (search patterns), key notation (mappings and the configuration), the file decoders (file
 //! contents), Git's porcelain output, error formats (`:grep` and `:make` output), undo files,
 //! recovery journals and snapshots, the state file, JSON-RPC messages (language servers and
-//! agents), and the configuration file (a trusted project's `.guru/config.toml`).
+//! agents), the configuration file (a trusted project's `.guru/config.toml`), and
+//! `devcontainer.json` files (any project's).
 
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ use proptest::prelude::*;
 use proptest::sample::Index;
 
 use guru::core::buffer::Encoding;
+use guru::core::devcontainer::{NAME_LIMIT, parse_config_name};
 use guru::core::event::JournalRecord;
 use guru::core::git::{conflict_marker, parse_blame, parse_status};
 use guru::core::keymap::{NotationContext, format_keys, parse_keys, parse_map_keys};
@@ -174,6 +176,16 @@ command = "claude-agent-acp"
 error_formats = ["gcc"]
 "#;
 
+const DEVCONTAINER: &str = "\u{FEFF}// The project's container
+{
+    \"name\": \"Rust \\\"stable\\\" é\", /* shown in the question */
+    \"image\": \"mcr.microsoft.com/devcontainers/rust:1\",
+    \"features\": { \"ghcr.io/devcontainers/features/node:1\": {}, },
+    \"postCreateCommand\": \"cargo build // not a comment\",
+    \"customizations\": { \"vscode\": { \"extensions\": [\"rust-lang.rust-analyzer\",] } },
+}
+";
+
 /// A branched undo tree, encoded as an undo file, and the text of its current state.
 fn undo_seed() -> Result<(Vec<u8>, Text), Box<dyn std::error::Error>> {
     let mut text = Text::from("one\ntwo\nthree\n");
@@ -231,6 +243,8 @@ fn the_seeds_are_valid() -> Result<(), Box<dyn std::error::Error>> {
     guru::lsp::jsonrpc::Message::parse(RPC)?;
     let (_, errors) = guru::config::parse(std::str::from_utf8(CONFIG)?, "config.toml");
     assert_eq!(errors, []);
+    let name = parse_config_name(DEVCONTAINER)?;
+    assert_eq!(name.as_deref(), Some("Rust \"stable\" é"));
     Ok(())
 }
 
@@ -439,5 +453,22 @@ proptest! {
     fn fuzz_configuration(file in damaged(CONFIG.to_vec(), 10)) {
         let text = String::from_utf8_lossy(&file);
         let _ = guru::config::parse(&text, "config.toml");
+    }
+
+    /// `devcontainer.json`, which discovery reads in any project before it is trusted: a name,
+    /// if read, is never blank and never longer than the limit.
+    #[test]
+    fn fuzz_devcontainer_json(
+        file in prop_oneof![
+            text_of("{}[]\",:/*\\ \n\tname01e\u{FEFF}\u{301}", 60).prop_map(String::into_bytes),
+            damaged(DEVCONTAINER.as_bytes().to_vec(), 10),
+        ]
+    ) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let text = String::from_utf8_lossy(&file);
+        if let Ok(Some(name)) = parse_config_name(&text) {
+            prop_assert!(!name.trim().is_empty());
+            prop_assert!(name.graphemes(true).count() <= NAME_LIMIT);
+        }
     }
 }

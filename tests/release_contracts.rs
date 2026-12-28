@@ -252,6 +252,44 @@ fn diff_queries_about_buffers_not_compared_answer_safely_and_log() {
     assert_eq!(view.filler_above(1), 0);
 }
 
+#[test]
+fn devcontainer_paths_outside_the_project_are_refused_and_logged()
+-> Result<(), Box<dyn std::error::Error>> {
+    use guru::core::devcontainer::{
+        DevcontainerConfig, DevcontainerProject, workspace_in_container,
+    };
+    let log = Captured::default();
+    let _guard = log.install();
+    let root = EnvPath::new("/src/app")?;
+    let inside = DevcontainerConfig::new(root.join(b".devcontainer.json")?, None);
+    // No project is offered whose configuration or start lies outside it.
+    assert_eq!(
+        DevcontainerProject::new(root.clone(), root.clone(), Vec::new()),
+        None
+    );
+    log.take_violation("DevcontainerProject::new");
+    let outside_start = EnvPath::new("/src/application")?;
+    assert_eq!(
+        DevcontainerProject::new(root.clone(), outside_start.clone(), vec![inside]),
+        None
+    );
+    log.take_violation("DevcontainerProject::new");
+    let elsewhere = DevcontainerConfig::new(EnvPath::new("/etc/devcontainer.json")?, None);
+    assert_eq!(
+        DevcontainerProject::new(root.clone(), root.clone(), vec![elsewhere]),
+        None
+    );
+    log.take_violation("DevcontainerProject::new");
+    // guru then opens the workspace folder itself.
+    let workspace = EnvPath::new("/workspaces/app")?;
+    assert_eq!(
+        workspace_in_container(&workspace, &root, &outside_start),
+        None
+    );
+    log.take_violation("workspace_in_container");
+    Ok(())
+}
+
 /// The release binary holds none of the messages that the `contracts` crate gives a failed
 /// check (`Pre-condition of {function} violated: ...`): no contract check is compiled in,
 /// however the binary is built (design D34, plan M9.5). A debug binary holds them all.
