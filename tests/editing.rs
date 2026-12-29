@@ -59,7 +59,7 @@ use guru::core::event::{
     ShellMode, ShellOutcome, TerminalEvent, TimerId,
 };
 use guru::core::keymap::{NotationContext, parse_keys};
-use guru::core::location::{EnvPath, Location};
+use guru::core::location::{EnvId, EnvPath, Location};
 use guru::core::options::{
     OptionContext, OptionId, OptionKind, OptionScope, OptionStore, OptionValue, RawOptionValue,
 };
@@ -805,10 +805,15 @@ fn run_shell(job: &ShellJob) -> Result<ShellOutcome, String> {
         .spawn()
         .map_err(|err| format!("sh: {err}"))?;
     if let Some(mut stdin) = child.stdin.take() {
-        // The cases' input is small enough for the pipe: writing it all first cannot block.
-        stdin
-            .write_all(input.as_deref().unwrap_or_default().as_bytes())
-            .map_err(|err| format!("sh: {err}"))?;
+        // The cases' input is small enough for the pipe: writing it all first cannot block
+        // a command that reads it. A command that does not read it all (`echo`) may end and
+        // close the pipe first; as in the app's shell service, that is no error.
+        match stdin.write_all(input.as_deref().unwrap_or_default().as_bytes()) {
+            Err(err) if err.kind() != std::io::ErrorKind::BrokenPipe => {
+                return Err(format!("sh: {err}"));
+            }
+            _ => {}
+        }
     }
     let output = child
         .wait_with_output()
@@ -818,6 +823,29 @@ fn run_shell(job: &ShellJob) -> Result<ShellOutcome, String> {
         output: String::from_utf8_lossy(&output.stdout).into_owned(),
         ..ShellOutcome::default()
     })
+}
+
+/// A command that ignores its input, as `echo` does, may end before the input is written:
+/// its output is still the result (`g_moves_its_marks_over_the_lines_a_filter_adds`).
+#[test]
+fn run_shell_gives_the_output_of_a_command_that_ignores_its_input() {
+    // More input than a pipe holds, so that writing it always outlasts the command.
+    let input = "b\n".repeat(4 << 20);
+    let job = ShellJob {
+        id: 1,
+        env: EnvId::Local,
+        cwd: None,
+        shell: "sh".to_string(),
+        command: Some("echo y; echo z".to_string()),
+        mode: ShellMode::Captured {
+            input: Some(input),
+            limit: usize::MAX,
+        },
+        environment: Vec::new(),
+    };
+    let outcome = run_shell(&job).expect("the command runs");
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(outcome.output, "y\nz\n");
 }
 
 impl World {
