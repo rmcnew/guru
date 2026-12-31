@@ -56,7 +56,7 @@ use guru::core::clock::ManualClock;
 use guru::core::editor::{ClipboardAccess, Editor, EditorConfig};
 use guru::core::event::{
     ClipboardSelection, ClipboardText, Effect, Event, LoadedFile, ServiceMessage, ShellJob,
-    ShellMode, ShellOutcome, TerminalEvent, TimerId,
+    ShellMode, ShellOrigin, ShellOutcome, TerminalEvent, TimerId,
 };
 use guru::core::keymap::{NotationContext, parse_keys};
 use guru::core::location::{EnvId, EnvPath, Location};
@@ -842,6 +842,7 @@ fn run_shell_gives_the_output_of_a_command_that_ignores_its_input() {
             limit: usize::MAX,
         },
         environment: Vec::new(),
+        origin: ShellOrigin::User,
     };
     let outcome = run_shell(&job).expect("the command runs");
     assert_eq!(outcome.code, Some(0));

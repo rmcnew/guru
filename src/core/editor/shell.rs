@@ -12,11 +12,12 @@
 //! name with spaces or shell characters stays one word and cannot run anything. Vim inserts
 //! them as they are.
 
+use crate::core::agent::placement::AgentHost;
 use crate::core::buffer::{BufferId, Revision};
 use crate::core::edit::{Count, Operator};
-use crate::core::event::{Effect, ShellJob, ShellMode, ShellOutcome, prompt_ignores};
+use crate::core::event::{Effect, ShellJob, ShellMode, ShellOrigin, ShellOutcome, prompt_ignores};
 use crate::core::keymap::{Key, KeyInput};
-use crate::core::location::{EnvId, EnvPath, Location};
+use crate::core::location::{EnvId, EnvPath};
 use crate::core::options::{OptionId, OptionValue};
 use crate::core::text::{ByteCol, ByteIdx, Edit, LineIdx, Position, Text};
 
@@ -135,6 +136,7 @@ impl Editor {
             command,
             mode,
             environment: Vec::new(),
+            origin: ShellOrigin::User,
         };
         self.effects.push(Effect::RunShell(Box::new(job)));
         self.shell_job = Some(ShellWait {
@@ -442,13 +444,14 @@ impl Editor {
     /// A shell command ended (or could not be started): its output is used as its purpose
     /// says, files are checked, and the keys typed meanwhile run.
     /// Hands the terminal to an agent's sign-in (design §16.2): `command`, shell code that
-    /// guru built with every word quoted, runs with `environment` in `place`, and the session
-    /// opens again once it has ended.
+    /// guru built with every word quoted, runs with `environment` in `root` on the agent's
+    /// `host`, never on the local machine, and the session opens again once it has ended.
     pub(super) fn start_agent_shell(
         &mut self,
         command: String,
         environment: Vec<(String, String)>,
-        place: Location,
+        host: AgentHost,
+        root: EnvPath,
         session: crate::core::agent::protocol::SessionId,
         method: String,
     ) {
@@ -460,12 +463,13 @@ impl Editor {
         self.next_shell_id = self.next_shell_id.wrapping_add(1);
         let job = ShellJob {
             id,
-            shell: self.shell_for(&place.env),
-            env: place.env,
-            cwd: Some(place.path),
+            shell: self.shell_for(host.as_env_id()),
+            env: host.as_env_id().clone(),
+            cwd: Some(root),
             command: Some(command),
             mode: ShellMode::Terminal { prompt: true },
             environment,
+            origin: ShellOrigin::AgentSignIn(host),
         };
         self.effects.push(Effect::RunShell(Box::new(job)));
         self.shell_job = Some(ShellWait {

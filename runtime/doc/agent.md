@@ -1,9 +1,10 @@
 # The agent pane {#agent} {#agent.md} {#ai-agent}
 
 guru talks to AI coding agents with the Agent Client Protocol (ACP, version 1). An agent is a
-program that guru starts in the project: you write to it in a prompt, it answers in a
-transcript, and it reads files, writes files, and runs commands with your permission. guru
-installs no agent and sends nothing anywhere itself; the agent's program does.
+program that guru starts in the project, in a container or on an SSH host and never on this
+machine ([agent-hosts](#)): you write to it in a prompt, it answers in a transcript, and it
+reads files, writes files, and runs commands with your permission. guru installs no agent and
+sends nothing anywhere itself; the agent's program does.
 
 ```
 ┌──────────────────────────────────┬─────────────────────────────────┐
@@ -28,10 +29,10 @@ installs no agent and sends nothing anywhere itself; the agent's program does.
 
 Starts a session of agent `{name}`: of the same agent as the session shown, without a name,
 or else `claude`. The agent runs in the tab page's working directory, the project root, and in
-its environment: on an SSH host or in a container when the working directory is there
-([remote-cwd](#)). The pane opens on the right, two fifths of the screen wide (from 30 to 80
-columns): the transcript above, the prompt below, where the cursor goes. `<Leader>an` does
-the same. Names complete with `<Tab>`.
+its environment, which must be an SSH host or a container ([remote-cwd](#)): in a local working
+directory, guru shows an error and starts nothing ([agent-hosts](#)). The pane opens on the
+right, two fifths of the screen wide (from 30 to 80 columns): the transcript above, the prompt
+below, where the cursor goes. `<Leader>an` does the same. Names complete with `<Tab>`.
 
 Each session is one process of the agent's. Sessions end when guru exits; their transcripts are
 not kept.
@@ -68,6 +69,109 @@ report their own problems.
 
 Opens this help page.
 
+## Where agents run {#agent-hosts}
+
+Agents run only in a container or on an SSH host, never on the machine guru runs on. An agent
+runs programs that read and write files with your access: on this machine, it could read your
+credentials, change your files, and change guru's own settings and the projects you trust.
+There, it reaches only what the container or the host gives it.
+
+The working directory of the tab page decides where an agent runs, as it decides where shell
+commands run, not the file you edit. To run an agent for a project:
+
+- in its devcontainer: `:Container up` in the project starts it and opens a tab page there
+  ([:Container-up](#)); `:Container attach {name}` opens a running container;
+- on an SSH host: `:Remote ssh {host}` opens a tab page in the home directory there
+  ([:Remote-ssh](#)); `:tcd` moves it to the project.
+
+In a local working directory, `:Agent new`, `<Leader>an`, and `:Agent toggle` show an error
+and start nothing:
+
+```
+guru: agents run only in a devcontainer or on an SSH host: open the project with :Container up or :Remote ssh
+```
+
+Opening a remote file does not change the working directory. When the current file is remote
+and the working directory local, the error names the command that moves the tab page to the
+file's directory:
+
+```
+guru: the working directory is local (/home/me); :tcd container://app/workspaces/app runs agents in container://app
+```
+
+No setting lets an agent run on this machine. An agent's commands and the program that signs
+you in to it ([agent-sign-in](#)) run where the agent runs. A user who runs guru itself inside
+a container runs agents in another container, such as a devcontainer started with Podman in
+it, or on a host.
+
+## The check before an agent starts {#agent-host-check}
+
+Before it starts an agent, guru checks the container or host the agent would run in. A check
+that cannot run, because the engine's report is unreadable or the host does not answer within
+15 seconds, refuses (`could not check how container://app is isolated: ...`). A check that
+ran is not repeated while the connection lasts; a new connection is checked again, and so is
+one whose check could not run.
+
+**Containers.** An agent runs only in a devcontainer: a container the Dev Containers CLI made,
+which carries its `devcontainer.local_folder` or `devcontainer.config_file` label. The project
+folder is the folder that label names, when the container mounts exactly that folder. guru
+reads the container's settings and every mount from the engine, and compares each mount's
+source with this machine's paths, through symbolic links.
+
+A container that gives the agent control of this machine is refused, and the transcript lists
+why, one line each:
+
+- it mounts `/`, your home directory, or a directory that holds it;
+- it mounts any part of guru's configuration, state, data, cache, or runtime directories, even
+  one file, or a directory that holds one;
+- it mounts a socket that starts programs here: a container engine's (Podman, Docker,
+  containerd, also those `DOCKER_HOST` and `CONTAINER_HOST` name), your D-Bus session bus, or
+  your systemd.
+
+A container whose settings weaken its isolation without handing over control runs an agent
+only once you say so: privileged mode, the host's processes, network, or IPC namespace, added
+capabilities, host devices, relaxed security options (`seccomp=unconfined`,
+`label=disable`, ...), a mounted socket, your SSH keys or SSH agent, a host path guru could
+not resolve, and host files outside the project folder. guru asks, with "Refuse" first, which
+`<Esc>`, `<CR>`, and `CTRL-C` pick:
+
+```
+container://app weakens its isolation from this machine:
+  - it is privileged
+  - it shares the host's network
+An agent there may reach this machine with your access.
+[R]efuse, (S)tart anyway:
+```
+
+The question lists up to eight reasons, fewer on a short screen; the transcript lists them
+all. "Start anyway" is remembered for that container, by the id its engine gave it, until guru
+exits: a container made again, even under the same name, is asked about again. Refusing marks
+the session failed. A container engine set to share the host's network or IPC namespace with
+every container (`netns="host"` or `ipcns="host"` in `containers.conf`) makes every container
+it starts one that guru asks about.
+
+**SSH hosts.** guru checks that the host is not this machine reached as you, and does not
+share your home directory or guru's directories with it, such as through a network file
+system. It makes a private file holding a random token in guru's directory of SSH control
+sockets, in your home directory (unless it cannot be written), and in guru's state and
+configuration directories, and asks the host to read the same paths. A host that reads back a
+token is refused, and so is a host the check cannot run on. The files are removed afterwards;
+files left behind by a guru that was stopped during a check are removed when guru starts, once
+they are an hour old. Every connection guru makes forwards nothing ([remote-forwarding](#)), so an
+agent on a host cannot use your SSH keys or reach this machine through it. For agents, use an
+account of their own on the host, which holds only what they need.
+
+**Files open on both sides of a mount.** A file in a container's verified bind mount
+([remote-container](#)) can be open twice: in the container, where the agent writes it, and on
+this machine, under its local name. Unsaved changes in the local buffer count as yours: a
+prompt waits for them ([agent-clean-start](#)), an agent's write to the file asks which version to
+keep, and rejecting a turn asks before it restores the file. When you take the agent's
+version, or restore, the local buffer gets the same text as one change, which `u` takes back,
+and once the file is written the buffer matches it, with no question about a change made by
+others. An agent that reads the file gets the local buffer's text when no buffer in the
+container holds it. `:Agent add` in the local buffer attaches the file under its container
+path; a file the agent cannot reach goes with its text and its name.
+
 ## The transcript and the prompt {#agent-pane}
 
 The transcript is a read-only Markdown buffer: what you sent, each under `## You (N)` with
@@ -103,7 +207,8 @@ you like.
 Sends the prompt and the context attached to it, and empties the prompt; `u` brings the text
 back. One turn runs at a time. {#agent-clean-start} If buffers of files in the project have
 unsaved changes, guru asks first, since the agent would read and write the files under them:
-`[C]ancel, (S)ave and send, (I)gnore and send`.
+`[C]ancel, (S)ave and send, (I)gnore and send`. Buffers on this machine of files in the
+container's bind mounts count too ([agent-host-check](#)).
 
 #### `:Agent cancel` {#:Agent-cancel}
 
@@ -115,7 +220,9 @@ cancelled.
 Attaches the current buffer's file to the next prompt (`<Leader>ac`), or, with a range, those
 lines (`:'<,'>Agent add`, or `<Leader>ac` in Visual mode). The agent gets the buffer's text, unsaved changes
 included. `:Agent add diagnostics` attaches the buffer's diagnostics from its language
-servers ([lsp-diagnostics](#)).
+servers ([lsp-diagnostics](#)). A file on this machine in the container's bind mount is
+attached under its path in the container; another file the agent cannot reach is sent as its
+text with its name.
 
 #### `:Agent mode [{mode}]` {#:Agent-mode}
 
@@ -149,8 +256,9 @@ wait for your answers at a time; guru refuses more at once.
 and is saved, in the file's format and without formatting; the directories a new file needs
 are made. The agent hears that it succeeded once the file is written. A change whose save
 failed stays the agent's: rejecting the turn takes it back without asking. If the buffer has
-unsaved changes of yours, guru asks which to keep: `[Y]ours, (A)gent's`. Taking the agent's
-replaces yours as one undo step, so `u` brings them back. Changes of yours saved before a
+unsaved changes of yours, or the file's buffer on this machine does ([agent-host-check](#)),
+guru asks which to keep: `[Y]ours, (A)gent's`. Taking the agent's replaces yours as one undo
+step, so `u` brings them back. Changes of yours saved before a
 prompt (`(S)ave and send`) are formatted as `:w` formats them.
 
 {#agent-commands} Commands run in the agent's environment, in the project root unless the
@@ -187,13 +295,14 @@ turn's.
 Puts each file the turn changed back as it was before the turn, as one undo step, and saves
 it; a file the turn created is deleted, with its buffer, and the directories made for it stay.
 A new file the turn could not save is only dropped. If a file changed after the agent wrote
-it, guru asks first: `[K]eep it, (R)estore`. A file that cannot be restored keeps its content
+it, or its buffer on this machine has unsaved changes ([agent-host-check](#)), guru asks
+first: `[K]eep it, (R)estore`. A file that cannot be restored keeps its content
 from before the turn, so rejecting again tries again.
 
 ## Agents {#config-agents} {#agent-presets}
 
-guru knows these agents; the program must be installed, and signed in, where the project is:
-on the local machine, or on the SSH host or in the container of a remote project.
+guru knows these agents; the program must be installed, and signed in, in the container or on
+the SSH host where the agent runs ([agent-hosts](#)).
 
 | Name | Command | Install |
 |------|---------|---------|
@@ -216,7 +325,7 @@ environment = { MY_AGENT_TOKEN = "..." }
 |-----|----------|
 | `command` {#config-agents.command} | The program |
 | `args` {#config-agents.args} | Its arguments |
-| `environment` {#config-agents.environment} | A table of environment variables for it, named with letters, digits, and `_`, not starting with a digit. guru passes nothing else of its own environment on to an agent in another environment: keys an agent needs go here, or where it runs. In a container, the values reach the agent through the container engine's environment, never on a command line. |
+| `environment` {#config-agents.environment} | A table of environment variables for it, named with letters, digits, and `_`, not starting with a digit. guru passes nothing else of its own environment on to an agent: keys an agent needs go here, or where it runs. In a container, the values reach the agent through the container engine's environment, never on a command line. |
 | `review` {#config-agents.review} | `"always"` (the default): ask about a turn's changes when it ends; `"on-demand"`: only with `gr` or `:Agent review` |
 | `confirm_commands` {#config-agents.confirm_commands} | Ask before each command (default `true`) |
 | `allow_writes` {#config-agents.allow_writes} | Allow writes in the project for the whole session without asking (default `false`); writes outside the project and to `.git/`, `.guru/`, and `.devcontainer/` are always asked about |

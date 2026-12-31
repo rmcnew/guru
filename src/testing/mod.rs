@@ -5,11 +5,13 @@
 //! library code, it follows the production rules: no `unwrap` or `expect`, and only the
 //! library's own dependencies.
 
+mod agent_envs;
 pub mod conformance;
 mod fake_agent;
 mod fake_lsp;
 mod memory_env;
 
+pub use agent_envs::{TEST_AGENT_ENV, TEST_CONTAINER_ID, agent_envs, safe_host_facts};
 pub use fake_agent::{FAKE_SESSION, FakeAgent, TurnStep};
 pub use fake_lsp::{FakeReply, FakeServer};
 pub use memory_env::{MemoryEnv, ProcessHandler, ProcessIo, ScriptedProcess, WriteStep};

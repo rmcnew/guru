@@ -882,6 +882,7 @@ impl Editor {
             .as_ref()
             .is_some_and(|p| p.buffer == buffer)
             || self.reloading.contains(&buffer)
+            || self.agent_mirror_waits(buffer)
         {
             return;
         }

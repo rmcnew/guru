@@ -17,7 +17,8 @@ use std::sync::Arc;
 use contracts::*;
 
 use super::config::AgentConfig;
-use crate::core::location::{EnvId, EnvPath};
+use super::placement::{Acknowledged, AgentHost, Finding};
+use crate::core::location::EnvPath;
 
 pub use crate::core::lsp::protocol::RequestId;
 
@@ -37,13 +38,17 @@ impl fmt::Display for SessionId {
 pub struct StartRequest {
     /// The agent.
     pub config: Arc<AgentConfig>,
-    /// The environment it runs in: the project's (design D24).
-    pub env: EnvId,
+    /// The environment it runs in: the project's (design D24), which is a devcontainer or an
+    /// SSH host and never the local machine (plan agent-protection §5.2).
+    pub env: AgentHost,
     /// The project root: the agent's working directory and its session's `cwd`.
     pub root: EnvPath,
     /// The ACP session to continue (`:Agent restart`), with `session/load` or
     /// `session/resume` if the agent offers either; otherwise a new session starts.
     pub resume: Option<String>,
+    /// The user's "Start anyway" for the findings of a container, tied to the container's id
+    /// (plan agent-protection §5.8): the host check allows them only for that container.
+    pub acknowledged: Option<Acknowledged>,
 }
 
 /// One part of a prompt (design §16.3: text plus context attachments).
@@ -733,8 +738,24 @@ pub enum AgentEvent {
     StartFailed {
         /// The session.
         session: SessionId,
-        /// Why, with what to do about it.
+        /// Why, with what to do about it, on one line.
         error: String,
+        /// Lines the transcript lists below it, such as the findings that refused a container.
+        details: Vec<String>,
+    },
+    /// The container's isolation is weakened: the user is asked whether to start the agent
+    /// there anyway (plan agent-protection §5.8). The agent is down; a
+    /// [`AgentCommand::Start`] with [`StartRequest::acknowledged`] set for these findings
+    /// starts it.
+    HostQuestion {
+        /// The session.
+        session: SessionId,
+        /// The container.
+        host: AgentHost,
+        /// Its id, which the acknowledgement names.
+        container_id: String,
+        /// What weakens its isolation, the riskiest first.
+        findings: Vec<Finding>,
     },
     /// The agent wants the user to sign in first.
     AuthRequired {
@@ -847,6 +868,7 @@ impl AgentEvent {
         match self {
             AgentEvent::Started { session, .. }
             | AgentEvent::StartFailed { session, .. }
+            | AgentEvent::HostQuestion { session, .. }
             | AgentEvent::AuthRequired { session, .. }
             | AgentEvent::Update { session, .. }
             | AgentEvent::Request { session, .. }
@@ -869,6 +891,11 @@ impl fmt::Debug for AgentEvent {
         match self {
             AgentEvent::Started { .. } => write!(f, "Started({session})"),
             AgentEvent::StartFailed { .. } => write!(f, "StartFailed({session})"),
+            AgentEvent::HostQuestion { host, findings, .. } => write!(
+                f,
+                "HostQuestion({session}, {host}, {} findings)",
+                findings.len()
+            ),
             AgentEvent::AuthRequired { methods, .. } => {
                 write!(f, "AuthRequired({session}, {} methods)", methods.len())
             }

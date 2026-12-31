@@ -9,6 +9,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use tokio::io::AsyncReadExt;
 
+use crate::core::agent::placement::LocalDirs;
 use crate::env::{
     ByteStream, CommandSpec, EnvError, EnvErrorKind, EnvHandle, EnvOp, EnvPath, FileKind,
     RemoveKind, StdioSpec, WriteMethod, WriteOptions,
@@ -445,6 +446,23 @@ pub async fn check_files(
         return Err(fail(check, format!("{resolved} then {again}")));
     }
     Ok(())
+}
+
+/// Runs the host-check check (plan agent-protection §5.4): the facts an environment reports
+/// for an agent's host check are of its own kind, and an environment that cannot gather them
+/// fails with an error of [`EnvOp::HostCheck`].
+///
+/// # Errors
+///
+/// Returns the failed check.
+pub async fn check_host_facts(env: &EnvHandle) -> Result<(), ConformanceError> {
+    let check = "host facts are of the environment's own kind";
+    match env.agent_host_facts(&LocalDirs::default()).await {
+        Ok(facts) if facts.is_of(&env.id()) => Ok(()),
+        Ok(facts) => Err(fail(check, format!("{} reported {facts:?}", env.id()))),
+        Err(e) if e.op() == EnvOp::HostCheck => Ok(()),
+        Err(e) => Err(fail(check, format!("wrong error: {e}"))),
+    }
 }
 
 /// The process [`check_processes`] runs; environments without a shell must script it.

@@ -144,6 +144,11 @@ impl Editor {
         }
     }
 
+    /// What a remote environment reported when it last connected.
+    pub(super) fn env_info(&self, env: &EnvId) -> Option<&EnvInfo> {
+        self.remote.envs.get(env).map(|(_, info)| info)
+    }
+
     /// The default directory of a remote environment, if known: its working directory, or
     /// else its home.
     fn env_workdir(&self, env: &EnvId) -> Option<&EnvPath> {
@@ -976,6 +981,7 @@ mod tests {
         let info = EnvInfo {
             home: Some(path("/home/b")),
             workdir: Some(path("/home/b")),
+            ..EnvInfo::default()
         };
         remote(
             editor,

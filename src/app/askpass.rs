@@ -32,7 +32,7 @@ use zeroize::Zeroizing;
 use crate::core::event::ServiceMessage;
 use crate::core::location::EnvId;
 use crate::core::remote::{AskpassKind, AskpassPrompt, RemoteEvent, Secret};
-use crate::env::{Askpass, AskpassTicket};
+use crate::env::{Askpass, AskpassTicket, random_token};
 
 /// The variable that names the server's socket for the helper.
 pub const SOCKET_VAR: &str = "GURU_ASKPASS_SOCKET";
@@ -223,17 +223,6 @@ impl Askpass for AskpassServer {
 }
 
 /// 32 random bytes from the system, as hex.
-fn random_token() -> std::io::Result<Zeroizing<String>> {
-    let mut bytes = Zeroizing::new([0u8; 32]);
-    std::fs::File::open("/dev/urandom")?.read_exact(bytes.as_mut())?;
-    let mut token = Zeroizing::new(String::with_capacity(64));
-    for byte in bytes.iter() {
-        use std::fmt::Write as _;
-        let _ = write!(token, "{byte:02x}");
-    }
-    Ok(token)
-}
-
 /// Accepts the helper's connections until cancelled, then removes the socket.
 async fn serve(listener: UnixListener, inner: Arc<Inner>, cancel: CancellationToken) {
     loop {

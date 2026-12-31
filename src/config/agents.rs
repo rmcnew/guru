@@ -276,4 +276,22 @@ environment = { "1A" = "x" }
         assert!(config.agents.get("a").is_none());
         assert!(config.agents.get("f").is_none());
     }
+
+    #[test]
+    fn agent_keys_cannot_choose_where_an_agent_runs() {
+        // Plan agent-protection §4.6: agents never run locally, and no key says otherwise.
+        let text = r#"
+[agents]
+local = true
+
+[agents.claude]
+run_locally = true
+"#;
+        let (config, errors) = parse(text, "config.toml");
+        let shown: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert!(shown[0].contains("agents.local"), "{shown:?}");
+        assert!(shown[1].contains("agents.claude.run_locally"), "{shown:?}");
+        assert!(config.agents.get("local").is_none());
+    }
 }

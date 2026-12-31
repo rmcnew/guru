@@ -16,8 +16,13 @@
 //!   modification time, so their changes are found by comparing BLAKE3 hashes of their
 //!   contents. Images without a shell (distroless) support files in bind mounts only, and
 //!   other paths fail with an error that says so.
-//! - **Processes** run with `exec -i [-u user] -- name`, through the POSIX wrapper
-//!   (`env::posix`) when the container has a shell, and with `-w` and `-e` otherwise.
+//! - **Processes** run with `exec -i [-u user] -- id`, through the POSIX wrapper
+//!   (`env::posix`) when the container has a shell, and with `-w` and `-e` otherwise. Every
+//!   `exec` names the id `inspect` gave, not the name: a container made again under the same
+//!   name is a lost connection, and the next use inspects it again (plan agent-protection E10).
+//! - **The host check** of an agent (plan agent-protection §5.7) uses every mount `inspect`
+//!   declares, the CLI's labels, and the isolation settings of `HostConfig`, read so that
+//!   anything unexpected fails the check closed.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -39,7 +44,12 @@ use super::{
     EnvOp, EnvPath, EnvState, Environment, FileKind, FileStat, ProcessStatus, RemoveKind,
     StatusSink, StdioSpec, WriteMethod, WriteOptions, WriteReport,
 };
+use crate::core::agent::placement::{
+    CheckFailure, ContainerFacts, EngineProblem, HostFacts, HostMount, Isolation, LocalDirs,
+    Namespace,
+};
 use crate::core::location::ContainerName;
+use crate::core::remote::MountMap;
 
 /// Size of the chunks a file is read in.
 const READ_CHUNK: usize = 64 * 1024;
@@ -157,9 +167,40 @@ pub(super) struct BindMount {
     pub(super) writable: bool,
 }
 
+/// A mount as `inspect` declares it, verified or not, for the host check (plan
+/// agent-protection §5.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Declared {
+    /// A host file or directory.
+    Bind {
+        source: PathBuf,
+        destination: EnvPath,
+        writable: bool,
+    },
+    /// A named volume, which may bind a host directory (`volume inspect` tells).
+    Volume {
+        name: String,
+        destination: EnvPath,
+        writable: bool,
+    },
+}
+
 /// What `inspect` and a first command told about the container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Inspected {
+    /// The container's id, 64 hex digits: every command after inspecting names it, so that a
+    /// container made again under the same name is never used unchecked (plan
+    /// agent-protection E10).
+    pub(super) id: String,
+    /// The Dev Containers CLI made the container: it carries `devcontainer.local_folder` or
+    /// `devcontainer.config_file` (plan agent-protection §5.5).
+    pub(super) devcontainer: bool,
+    /// The folder `devcontainer.local_folder` names, if it is absolute.
+    pub(super) local_folder: Option<PathBuf>,
+    /// Every mount, before verification, or what made the list unreadable.
+    pub(super) declared: Result<Vec<Declared>, EngineProblem>,
+    /// The isolation settings, or what made them unreadable.
+    pub(super) isolation: Result<Isolation, EngineProblem>,
     /// The bind mounts whose host paths are used: after connecting, only those verified
     /// (review M7 H-1).
     pub(super) mounts: Vec<BindMount>,
@@ -184,6 +225,9 @@ pub struct ContainerEnv {
     name: ContainerName,
     options: ContainerOptions,
     state: tokio::sync::Mutex<Option<Arc<Inspected>>>,
+    /// The host facts of the connection they were gathered on: only success is kept, and a
+    /// new connection is checked again (plan agent-protection §5.4).
+    facts: tokio::sync::Mutex<Option<(Arc<Inspected>, HostFacts)>>,
     last: Mutex<Instant>,
     children: Arc<AtomicUsize>,
     connected: AtomicBool,
@@ -237,6 +281,23 @@ pub(super) fn parse_inspect(json: &str) -> Result<Inspected, String> {
     if !running {
         return Err("the container is not running".to_owned());
     }
+    let id = container
+        .get("Id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| valid_id(id))
+        .ok_or_else(|| EngineProblem::Id.to_string())?
+        .to_owned();
+    let label = |key: &str| {
+        container
+            .pointer("/Config/Labels")
+            .and_then(|labels| labels.get(key))
+            .and_then(serde_json::Value::as_str)
+    };
+    let devcontainer =
+        label("devcontainer.local_folder").is_some() || label("devcontainer.config_file").is_some();
+    let local_folder = label("devcontainer.local_folder")
+        .filter(|folder| folder.starts_with('/'))
+        .map(PathBuf::from);
     let mut mounts: Vec<BindMount> = container
         .get("Mounts")
         .and_then(serde_json::Value::as_array)
@@ -302,20 +363,274 @@ pub(super) fn parse_inspect(json: &str) -> Result<Inspected, String> {
         .and_then(|pid| u32::try_from(pid).ok())
         .filter(|&pid| pid > 0);
     Ok(Inspected {
+        id,
+        devcontainer,
+        local_folder,
+        declared: declared_mounts(container),
+        isolation: isolation(container),
         mounts,
         mount_points,
         user: remote_user.or(config_user),
-        info: EnvInfo { home, workdir },
+        info: EnvInfo {
+            home,
+            workdir,
+            ..EnvInfo::default()
+        },
         shell: true,
         pid,
         host_writes: false,
     })
 }
 
+/// Whether `id` is a container id as both engines write it: 64 lowercase hex digits.
+fn valid_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Every mount `inspect` declares (plan agent-protection §5.7): bind mounts and named
+/// volumes. A missing `Mounts`, or one that is neither a list nor `null`, and a bind mount
+/// without an absolute host path and a destination, make the list unreadable, so that the host
+/// check fails closed.
+fn declared_mounts(container: &serde_json::Value) -> Result<Vec<Declared>, EngineProblem> {
+    let list = match container.get("Mounts") {
+        Some(serde_json::Value::Null) => return Ok(Vec::new()),
+        Some(serde_json::Value::Array(list)) => list,
+        _ => return Err(EngineProblem::Mounts),
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for mount in list {
+        let field = |key: &str| mount.get(key).and_then(serde_json::Value::as_str);
+        let destination = || {
+            field("Destination")
+                .and_then(|d| EnvPath::new(d).ok())
+                .ok_or(EngineProblem::Mounts)
+        };
+        // A mount that does not say is taken as writable.
+        let writable = mount
+            .get("RW")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        match field("Type") {
+            Some("bind") => {
+                let source = field("Source")
+                    .filter(|s| s.starts_with('/'))
+                    .ok_or(EngineProblem::Mounts)?;
+                out.push(Declared::Bind {
+                    source: PathBuf::from(source),
+                    destination: destination()?,
+                    writable,
+                });
+            }
+            Some("volume") => {
+                let name = field("Name")
+                    .filter(|n| !n.is_empty())
+                    .ok_or(EngineProblem::Mounts)?;
+                out.push(Declared::Volume {
+                    name: name.to_owned(),
+                    destination: destination()?,
+                    writable,
+                });
+            }
+            // `tmpfs`, `image`, and the like hold no host files.
+            Some(_) => {}
+            None => return Err(EngineProblem::Mounts),
+        }
+    }
+    Ok(out)
+}
+
+/// The isolation settings of `HostConfig` (plan agent-protection §5.7). Inside it, a missing
+/// key and a `null` both mean "not set", as Podman and Docker write both; a missing or
+/// non-object `HostConfig`, and a key of another type, make the settings unreadable, so that
+/// the host check fails closed.
+fn isolation(container: &serde_json::Value) -> Result<Isolation, EngineProblem> {
+    use serde_json::Value;
+    let config = container
+        .get("HostConfig")
+        .and_then(Value::as_object)
+        .ok_or(EngineProblem::HostConfig)?;
+    let get = |key: &str| config.get(key).filter(|v| !v.is_null());
+    let privileged = match get("Privileged") {
+        None => false,
+        Some(Value::Bool(privileged)) => *privileged,
+        Some(_) => return Err(EngineProblem::HostConfig),
+    };
+    let mut namespaces = Vec::new();
+    for (key, namespace) in [
+        ("PidMode", Namespace::Pid),
+        ("NetworkMode", Namespace::Network),
+        ("IpcMode", Namespace::Ipc),
+    ] {
+        match get(key) {
+            None => {}
+            Some(Value::String(mode)) => {
+                if mode == "host" || mode.starts_with("ns:") {
+                    namespaces.push(namespace);
+                }
+            }
+            Some(_) => return Err(EngineProblem::HostConfig),
+        }
+    }
+    let strings = |key: &str| match get(key) {
+        None => Ok(Vec::new()),
+        Some(Value::Array(list)) => list
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or(EngineProblem::HostConfig)
+            })
+            .collect(),
+        Some(_) => Err(EngineProblem::HostConfig),
+    };
+    let unconfined = strings("SecurityOpt")?
+        .into_iter()
+        .filter(|option| relaxes(option))
+        .collect();
+    let devices = match get("Devices") {
+        None => false,
+        Some(Value::Array(list)) => !list.is_empty(),
+        Some(_) => return Err(EngineProblem::HostConfig),
+    };
+    Ok(Isolation {
+        privileged,
+        namespaces,
+        unconfined,
+        devices,
+        cap_add: strings("CapAdd")?,
+    })
+}
+
+/// Whether a `SecurityOpt` entry relaxes the container's confinement. It is split at the first
+/// `=` or `:`, as the engines write either.
+fn relaxes(option: &str) -> bool {
+    let (key, value) = option.split_once(['=', ':']).unwrap_or((option, ""));
+    key == "unmask"
+        || matches!(
+            (key, value),
+            ("seccomp" | "apparmor" | "systempaths", "unconfined") | ("label", "disable")
+        )
+}
+
+/// Parses `volume inspect`'s JSON: `Some(Some(dir))` for a volume of the `local` driver whose
+/// options bind the host directory `dir` (`o` holds `bind`, and `device` names it), which is a
+/// bind mount of `dir`; `Some(None)` for another volume; `None` if it is unreadable.
+pub(super) fn parse_volume(json: &str) -> Option<Option<PathBuf>> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let volume = value.as_array()?.first()?;
+    let driver = volume.get("Driver")?.as_str()?;
+    let option = |key: &str| {
+        volume
+            .get("Options")
+            .and_then(|options| options.get(key))
+            .and_then(serde_json::Value::as_str)
+    };
+    let binds = option("o").is_some_and(|o| {
+        o.split(',')
+            .any(|part| matches!(part.trim(), "bind" | "rbind"))
+    });
+    match (driver, binds, option("device")) {
+        ("local", true, Some(device)) if device.starts_with('/') => {
+            Some(Some(PathBuf::from(device)))
+        }
+        // It binds something, but what is unreadable.
+        ("local", true, _) => None,
+        _ => Some(None),
+    }
+}
+
+/// Reads an engine's reports as the host check does, for the fuzz target in `tests/fuzz.rs`
+/// (plan agent-protection §9): the container's id, if `inspect`'s output is accepted, and what
+/// `volume inspect`'s output gives ([`parse_volume`]).
+#[doc(hidden)]
+#[must_use]
+pub fn read_engine_reports(
+    inspect: &str,
+    volume: &str,
+) -> (Option<String>, Option<Option<PathBuf>>) {
+    let id = parse_inspect(inspect).ok().map(|inspected| {
+        // Reading the mounts and settings must not fail on any input either.
+        let _ = (&inspected.declared, &inspected.isolation);
+        inspected.id
+    });
+    (id, parse_volume(volume))
+}
+
+/// Resolves the host paths of the container's mounts and of its project folder on this
+/// machine (`hostpath::resolve_near`), and finds the mounted Unix sockets. It blocks.
+fn resolved_mounts(
+    binds: Vec<(PathBuf, EnvPath, bool)>,
+    project: Option<PathBuf>,
+) -> (Vec<HostMount>, Option<PathBuf>) {
+    use std::os::unix::fs::FileTypeExt;
+    let mounts = binds
+        .into_iter()
+        .map(|(source, destination, writable)| {
+            let (source, resolved) = hostpath::resolve_near(&source);
+            let socket = std::fs::metadata(&source).is_ok_and(|m| m.file_type().is_socket());
+            HostMount {
+                source,
+                resolved,
+                socket,
+                destination,
+                writable,
+            }
+        })
+        .collect();
+    (mounts, project.map(|p| hostpath::resolve_near(&p).0))
+}
+
+/// Whether the engine's error says it knows no container by the id it was given: the
+/// container was removed, or made again under the same name with a new id.
+fn gone(stderr: &str) -> bool {
+    stderr.to_ascii_lowercase().contains("no such container")
+}
+
+/// The error of a container that is gone ([`gone`]).
+fn gone_error(op: EnvOp, path: Option<&EnvPath>) -> EnvError {
+    EnvError::new(
+        op,
+        path,
+        EnvErrorKind::Disconnected,
+        "the container was removed or made again: it is inspected again on next use",
+    )
+}
+
+/// An unreadable report of the engine, as the host check's error.
+fn unreadable(problem: EngineProblem) -> EnvError {
+    EnvError::host_check(CheckFailure::Engine(problem))
+}
+
 /// Keeps the bind mounts whose host paths are what the container sees, and decides whether
 /// writes may go through them (review M7 H-1). `uid` is the container user's id, if the
 /// container told it; `own` is the user guru runs as.
-fn verify_mounts(mut inspected: Inspected, uid: Option<u32>, own: u32) -> Inspected {
+fn verify_mounts(inspected: Inspected, uid: Option<u32>, own: u32) -> Inspected {
+    let mut inspected = verified(inspected, uid, own);
+    share_mounts(&mut inspected);
+    inspected
+}
+
+/// Tells the core the verified mounts and every mount point, through which it maps files
+/// open on both sides (plan agent-protection §5.10).
+fn share_mounts(inspected: &mut Inspected) {
+    inspected.info.mounts = inspected
+        .mounts
+        .iter()
+        .filter_map(|m| {
+            Some(MountMap {
+                local: EnvPath::from_local(&m.source).ok()?,
+                container: m.destination.clone(),
+            })
+        })
+        .collect();
+    inspected
+        .info
+        .mount_points
+        .clone_from(&inspected.mount_points);
+}
+
+/// [`verify_mounts`]'s check of the mounts and of host writes.
+fn verified(mut inspected: Inspected, uid: Option<u32>, own: u32) -> Inspected {
     let Some(pid) = inspected
         .pid
         .filter(|&pid| hostpath::own_mount_namespace(pid))
@@ -447,6 +762,9 @@ async fn collect(mut data: ByteStream) -> Result<Vec<u8>, EnvError> {
 
 /// The error a script's exit code stands for.
 fn script_error(op: EnvOp, path: &EnvPath, code: Option<i32>, stderr: &str) -> EnvError {
+    if gone(stderr) {
+        return gone_error(op, Some(path));
+    }
     let kind = match code {
         Some(NOT_FOUND) => EnvErrorKind::NotFound,
         Some(IS_A_DIRECTORY) => EnvErrorKind::IsADirectory,
@@ -598,6 +916,7 @@ impl ContainerEnv {
             name,
             options,
             state: tokio::sync::Mutex::new(None),
+            facts: tokio::sync::Mutex::new(None),
             last: Mutex::new(Instant::now()),
             children: Arc::new(AtomicUsize::new(0)),
             connected: AtomicBool::new(false),
@@ -666,7 +985,7 @@ impl ContainerEnv {
             inspected.user = Some(user.clone());
         }
         // Whether the container has a shell, the user's id, and the user's home directory.
-        let mut probe = self.exec_prefix(false, false, inspected.user.as_deref());
+        let mut probe = Self::exec_prefix(&inspected.id, false, false, inspected.user.as_deref());
         probe.extend(
             [
                 "sh",
@@ -709,8 +1028,9 @@ impl ContainerEnv {
             .map_err(|_| "the bind mounts could not be checked".to_owned())
     }
 
-    /// `exec [-i] [-t] [-u user] --` and the container's name.
-    fn exec_prefix(&self, input: bool, tty: bool, user: Option<&str>) -> Vec<OsString> {
+    /// `exec [-i] [-t] [-u user] --` and `target`: the container's id once it is inspected
+    /// (plan agent-protection E10).
+    fn exec_prefix(target: &str, input: bool, tty: bool, user: Option<&str>) -> Vec<OsString> {
         let mut args: Vec<OsString> = vec!["exec".into()];
         if input {
             args.push("-i".into());
@@ -723,8 +1043,92 @@ impl ContainerEnv {
             args.push(user.into());
         }
         args.push("--".into());
-        args.push(self.name.as_str().into());
+        args.push(target.into());
         args
+    }
+
+    /// Forgets the container `id` after the engine found no container with that id: it was
+    /// removed, or made again under the same name. The next use inspects it again, with new
+    /// facts and a new id (plan agent-protection E10).
+    async fn lost(&self, id: &str, reason: &str) {
+        let mut state = self.state.lock().await;
+        if state.as_ref().is_some_and(|inspected| inspected.id == id) {
+            *state = None;
+            drop(state);
+            self.connected.store(false, Ordering::Release);
+            self.report(EnvState::Disconnected {
+                reason: reason.to_owned(),
+            });
+        }
+    }
+
+    /// Whether the container `id` is gone: asked of the engine after a process could not start
+    /// there, whose error output went to the caller.
+    async fn is_gone(&self, id: &str) -> bool {
+        let args: Vec<OsString> = ["inspect", "--type", "container", "--", id]
+            .map(OsString::from)
+            .to_vec();
+        matches!(self.engine(&args, None).await, Ok(out) if out.code != Some(0) && gone(&out.stderr))
+    }
+
+    /// What the host check needs (plan agent-protection §5.4, §5.7), gathered once for each
+    /// connection: concurrent checks wait for the first, and only success is kept.
+    async fn host_facts(&self) -> Result<HostFacts, EnvError> {
+        let inspected = self.inspected().await?;
+        let mut cache = self.facts.lock().await;
+        if let Some((seen, facts)) = &*cache
+            && Arc::ptr_eq(seen, &inspected)
+        {
+            return Ok(facts.clone());
+        }
+        let isolation = inspected.isolation.clone().map_err(unreadable)?;
+        let declared = inspected.declared.clone().map_err(unreadable)?;
+        let mut binds = Vec::with_capacity(declared.len());
+        for mount in declared {
+            match mount {
+                Declared::Bind {
+                    source,
+                    destination,
+                    writable,
+                } => binds.push((source, destination, writable)),
+                Declared::Volume {
+                    name,
+                    destination,
+                    writable,
+                } => {
+                    if let Some(source) = self.volume_device(&name).await? {
+                        binds.push((source, destination, writable));
+                    }
+                }
+            }
+        }
+        let project = inspected.local_folder.clone();
+        let (mounts, project) = blocking(move || Ok(resolved_mounts(binds, project)))
+            .await
+            .map_err(|_| unreadable(EngineProblem::Mounts))?;
+        let facts = HostFacts::Container(ContainerFacts {
+            id: inspected.id.clone(),
+            name: self.name.clone(),
+            devcontainer: inspected.devcontainer,
+            project,
+            isolation,
+            mounts,
+        });
+        *cache = Some((inspected, facts.clone()));
+        Ok(facts)
+    }
+
+    /// The host directory the named volume binds, if it is a bind volume ([`parse_volume`]).
+    async fn volume_device(&self, name: &str) -> Result<Option<PathBuf>, EnvError> {
+        let args: Vec<OsString> = ["volume", "inspect", "--", name]
+            .map(OsString::from)
+            .to_vec();
+        let out = self.engine(&args, None).await?;
+        if out.code != Some(0) {
+            return Err(unreadable(EngineProblem::Volume));
+        }
+        parse_volume(&String::from_utf8_lossy(&out.stdout))
+            .ok_or_else(|| unreadable(EngineProblem::Volume))
     }
 
     /// Runs the engine with `args` and waits, feeding `input` to it.
@@ -798,7 +1202,7 @@ impl ContainerEnv {
         if !inspected.shell {
             return Err(no_shell(EnvOp::Read, path));
         }
-        let mut args = self.exec_prefix(false, false, inspected.user.as_deref());
+        let mut args = Self::exec_prefix(&inspected.id, false, false, inspected.user.as_deref());
         args.extend(["sh", "-c", READ, "sh"].map(OsString::from));
         args.push(text(EnvOp::Read, path)?.into());
         let mut child = tokio::process::Command::new(&self.options.engine)
@@ -828,8 +1232,15 @@ impl ContainerEnv {
             path: path.clone(),
             done: false,
         };
-        let Some(first) = reader.next_piece().await? else {
-            return Ok(futures::stream::empty().boxed());
+        let first = match reader.next_piece().await {
+            Ok(Some(first)) => first,
+            Ok(None) => return Ok(futures::stream::empty().boxed()),
+            Err(error) if error.kind() == EnvErrorKind::Disconnected => {
+                self.lost(&inspected.id, "the container was removed or made again")
+                    .await;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
         };
         let rest = futures::stream::unfold(reader, |mut reader| async move {
             match reader.next_piece().await {
@@ -856,10 +1267,20 @@ impl ContainerEnv {
         if !inspected.shell {
             return Err(no_shell(op, path));
         }
-        let mut cmd = self.exec_prefix(input.is_some(), false, inspected.user.as_deref());
+        let mut cmd = Self::exec_prefix(
+            &inspected.id,
+            input.is_some(),
+            false,
+            inspected.user.as_deref(),
+        );
         cmd.extend(["sh", "-c", script, "sh"].map(OsString::from));
         cmd.extend(args.iter().map(OsString::from));
         let out = self.engine(&cmd, input).await?;
+        if out.code != Some(0) && gone(&out.stderr) {
+            self.lost(&inspected.id, "the container was removed or made again")
+                .await;
+            return Err(gone_error(op, Some(path)));
+        }
         self.touch();
         Ok(out)
     }
@@ -1249,7 +1670,12 @@ impl ContainerEnv {
     async fn spawn_process(&self, command: &CommandSpec) -> Result<Child, EnvError> {
         let inspected = self.inspected().await?;
         let (stdin, stdout, stderr) = command.stdio();
-        let mut args = self.exec_prefix(stdin != StdioSpec::Null, false, inspected.user.as_deref());
+        let mut args = Self::exec_prefix(
+            &inspected.id,
+            stdin != StdioSpec::Null,
+            false,
+            inspected.user.as_deref(),
+        );
         // The engine sets the variables from its own environment (`-e NAME`), so that their
         // values, such as an agent's keys, are on no command line (review M8 H-5).
         let at = args.len().saturating_sub(2);
@@ -1288,7 +1714,17 @@ impl ContainerEnv {
             .map_err(|e| EnvError::io(EnvOp::Spawn, command.working_dir(), e))?;
         let mut out = child.stdout.take();
         let pid = match (inspected.shell, out.as_mut()) {
-            (true, Some(out)) => posix::read_marker(out, command).await?,
+            (true, Some(out)) => match posix::read_marker(out, command).await {
+                Ok(pid) => pid,
+                Err(error) => {
+                    if self.is_gone(&inspected.id).await {
+                        self.lost(&inspected.id, "the container was removed or made again")
+                            .await;
+                        return Err(gone_error(EnvOp::Spawn, command.working_dir()));
+                    }
+                    return Err(error);
+                }
+            },
             _ => None,
         };
         let out: Option<super::ChildOutput> = match (stdout, out) {
@@ -1317,7 +1753,7 @@ impl ContainerEnv {
                 pid,
                 exited: false,
                 engine: self.options.engine.clone(),
-                name: self.name.clone(),
+                target: inspected.id.clone(),
                 user: inspected.user.clone(),
                 children: Arc::clone(&self.children),
             }),
@@ -1396,14 +1832,15 @@ struct ContainerChild {
     /// The engine's process was waited for.
     exited: bool,
     engine: PathBuf,
-    name: ContainerName,
+    /// The container's id.
+    target: String,
     /// The user the program runs as, who may signal it.
     user: Option<String>,
     children: Arc<AtomicUsize>,
 }
 
 impl ContainerChild {
-    /// `exec [-u user] -- name kill -s KILL pid`.
+    /// `exec [-u user] -- id kill -s KILL pid`.
     fn kill_args(&self, pid: u32) -> Vec<OsString> {
         let mut args: Vec<OsString> = vec!["exec".into()];
         if let Some(user) = &self.user {
@@ -1411,7 +1848,7 @@ impl ContainerChild {
             args.push(user.into());
         }
         args.extend(
-            ["--", self.name.as_str(), "kill", "-s", "KILL"]
+            ["--", self.target.as_str(), "kill", "-s", "KILL"]
                 .into_iter()
                 .map(OsString::from),
         );
@@ -1650,6 +2087,13 @@ impl Environment for ContainerEnv {
         .boxed()
     }
 
+    fn agent_host_facts<'a>(
+        &'a self,
+        _local: &'a LocalDirs,
+    ) -> BoxFuture<'a, Result<HostFacts, EnvError>> {
+        self.host_facts().boxed()
+    }
+
     fn idle_for(&self, now: Instant) -> Option<Duration> {
         if !self.connected.load(Ordering::Acquire) || self.children.load(Ordering::Acquire) > 0 {
             return None;
@@ -1659,14 +2103,18 @@ impl Environment for ContainerEnv {
     }
 
     fn terminal_command(&self, command: &CommandSpec) -> Result<CommandSpec, EnvError> {
-        // The user known from inspecting, if it has happened; the container's own otherwise.
-        let user = self
-            .state
-            .try_lock()
-            .ok()
-            .and_then(|state| state.as_ref().and_then(|i| i.user.clone()))
-            .or_else(|| self.options.user.clone());
-        let mut args = self.exec_prefix(true, true, user.as_deref());
+        // The id and user known from inspecting, if it has happened; the name and the
+        // container's own user otherwise.
+        let known = self.state.try_lock().ok().and_then(|state| {
+            state
+                .as_ref()
+                .map(|inspected| (inspected.id.clone(), inspected.user.clone()))
+        });
+        let (target, user) = match known {
+            Some((id, user)) => (id, user.or_else(|| self.options.user.clone())),
+            None => (self.name.as_str().to_owned(), self.options.user.clone()),
+        };
+        let mut args = Self::exec_prefix(&target, true, true, user.as_deref());
         let at = args.len().saturating_sub(2);
         args.splice(at..at, env_options(command)?);
         args.extend(
@@ -1691,7 +2139,11 @@ impl Environment for ContainerEnv {
 mod tests {
     use super::*;
 
+    /// A container id as the engines write it.
+    const ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     const INSPECT: &str = r#"[{
+        "Id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "State": {"Running": true},
         "Config": {
             "User": "root",
@@ -1703,7 +2155,7 @@ mod tests {
             }
         },
         "Mounts": [
-            {"Type": "volume", "Source": "v", "Destination": "/data", "RW": true},
+            {"Type": "volume", "Name": "v", "Source": "v", "Destination": "/data", "RW": true},
             {"Type": "bind", "Source": "/home/u/p", "Destination": "/workspaces/p", "RW": true},
             {"Type": "bind", "Source": "/home/u/p/sub", "Destination": "/workspaces/p/sub", "RW": false}
         ]
@@ -1752,7 +2204,7 @@ mod tests {
     fn a_file_mounted_on_its_own_inside_a_mounted_folder_is_left_to_the_container() {
         // Review M7 H-1: the folder's own file at that place, which the container does not
         // see, would be read and written.
-        let json = r#"[{"State": {"Running": true}, "Config": {}, "Mounts": [
+        let json = r#"[{"Id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "State": {"Running": true}, "Config": {}, "Mounts": [
             {"Type": "bind", "Source": "/home/u/w", "Destination": "/work", "RW": true},
             {"Type": "bind", "Source": "/home/u/x", "Destination": "/work/x", "RW": true}]}]"#;
         let mut inspected = parse_inspect(json).expect("parses");
@@ -1765,6 +2217,46 @@ mod tests {
         assert!(ContainerEnv::host_path(&inspected, &path("/work/x/y")).is_none());
         assert!(ContainerEnv::host_path(&inspected, &path("/work/xy")).is_some());
         assert!(ContainerEnv::host_path(&inspected, &path("/work")).is_some());
+    }
+
+    #[test]
+    fn the_core_maps_files_through_the_verified_mounts_as_host_paths_do() {
+        // Plan agent-protection §5.10: the core's mapping and `host_path` follow one rule.
+        let json = r#"[{"Id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "State": {"Running": true}, "Config": {}, "HostsPath": "/run/hosts", "Mounts": [
+            {"Type": "bind", "Source": "/home/u/w", "Destination": "/work", "RW": true},
+            {"Type": "bind", "Source": "/home/u/x", "Destination": "/work/x", "RW": true}]}]"#;
+        let mut inspected = parse_inspect(json).expect("parses");
+        inspected
+            .mounts
+            .retain(|m| m.destination.as_bytes() == b"/work");
+        share_mounts(&mut inspected);
+        let path = |p: &str| EnvPath::new(p).expect("path");
+        assert_eq!(
+            inspected.info.mounts,
+            [MountMap {
+                local: path("/home/u/w"),
+                container: path("/work"),
+            }]
+        );
+        for p in [
+            "/work",
+            "/work/a.rs",
+            "/work/x",
+            "/work/x/y",
+            "/work/xy",
+            "/etc/hosts",
+            "/w",
+        ] {
+            let host = ContainerEnv::host_path(&inspected, &path(p)).map(|(beneath, _)| beneath);
+            let core = inspected.info.local_path(&path(p)).map(|local| {
+                let rest = local
+                    .as_bytes()
+                    .strip_prefix(b"/home/u/w")
+                    .expect("in the mount");
+                Beneath::new(std::path::Path::new("/home/u/w"), rest).expect("a path")
+            });
+            assert_eq!(core, host, "{p}");
+        }
     }
 
     #[test]
@@ -1882,7 +2374,9 @@ mod tests {
     fn fake_engine(dir: &std::path::Path) -> PathBuf {
         fake_engine_inspecting(
             dir,
-            r#"[{"State":{"Running":true},"Config":{"WorkingDir":"/"},"Mounts":[]}]"#,
+            &format!(
+                r#"[{{"Id":"{ID}","State":{{"Running":true}},"Config":{{"WorkingDir":"/"}},"Mounts":[],"HostConfig":{{}}}}]"#
+            ),
         )
     }
 
@@ -1891,15 +2385,29 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::write(dir.join("inspect.json"), json).expect("write the inspect output");
         let engine = dir.join("engine");
+        // `volume inspect` prints `volume.json`; a container id written to `gone` is one the
+        // engine no longer knows, as after the container was made again.
         let script = r#"#!/bin/sh
+here="$(dirname -- "$0")"
 case "$1" in
-inspect) cat "$(dirname -- "$0")/inspect.json" ;;
+inspect)
+  for last; do :; done
+  if [ -f "$here/gone" ] && [ "$last" = "$(cat "$here/gone")" ]; then
+    echo "Error: no container with name or ID \"$last\" found: no such container" >&2
+    exit 125
+  fi
+  cat "$here/inspect.json" ;;
+volume) cat "$here/volume.json" ;;
 exec)
   shift
   while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
     case "$1" in -u|-w|-e) shift ;; esac
     shift
   done
+  if [ -f "$here/gone" ] && [ "$2" = "$(cat "$here/gone")" ]; then
+    echo "Error: no container with name or ID \"$2\" found: no such container" >&2
+    exit 125
+  fi
   shift 2
   exec "$@" ;;
 *) exit 1 ;;
@@ -2068,6 +2576,7 @@ esac
         std::fs::write(source.join("f"), "the wrong machine's").expect("write");
         std::fs::write(destination.join("f"), "the container's").expect("write");
         let json = serde_json::json!([{
+            "Id": ID,
             "State": {"Running": true, "Pid": std::process::id()},
             "Config": {"WorkingDir": "/"},
             "Mounts": [{
@@ -2088,6 +2597,14 @@ esac
         let inspected = env.inspected().await.expect("inspected");
         assert!(inspected.mounts.is_empty(), "{:?}", inspected.mounts);
         assert!(!inspected.host_writes);
+        // The core maps no file through a mount that is not verified (plan agent-protection
+        // §5.10), but knows what is mounted.
+        let info = env.connect().await.expect("connects");
+        assert!(info.mounts.is_empty());
+        assert_eq!(
+            info.mount_points,
+            [EnvPath::from_local(&destination).expect("a path")]
+        );
         let new = EnvPath::from_local(&destination.join("new")).expect("a path");
         env.write_stream(
             &new,
@@ -2114,6 +2631,7 @@ esac
         std::fs::write(&mounted, "old").expect("write");
         std::fs::create_dir(&backups).expect("mkdir");
         let json = serde_json::json!([{
+            "Id": ID,
             "State": {"Running": true, "Pid": std::process::id()},
             "Config": {"WorkingDir": "/"},
             "HostsPath": "/run/engine/hosts",
@@ -2145,6 +2663,399 @@ esac
         assert_eq!(report.method, WriteMethod::InPlace);
         assert_eq!(std::fs::read_to_string(&mounted).expect("read"), "new");
         assert_eq!(std::fs::metadata(&mounted).expect("stat").ino(), inode);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Plan agent-protection: the container's id, labels, mounts, and isolation.
+    // ---------------------------------------------------------------------------------------
+
+    /// `INSPECT` with `HostConfig` set to `host_config`, a JSON value.
+    fn inspect_with_host_config(host_config: &str) -> String {
+        INSPECT.replacen(
+            r#""Mounts": ["#,
+            &format!(r#""HostConfig": {host_config}, "Mounts": ["#),
+            1,
+        )
+    }
+
+    #[test]
+    fn inspect_needs_a_container_id_of_64_hex_digits() {
+        let inspected = parse_inspect(INSPECT).expect("parses");
+        assert_eq!(inspected.id, ID);
+        let error = EngineProblem::Id.to_string();
+        for bad in [
+            "",
+            "abc",
+            &ID.to_uppercase(),
+            &format!("{ID}0"),
+            &"g".repeat(64),
+        ] {
+            let json = INSPECT.replacen(ID, bad, 1);
+            assert_eq!(parse_inspect(&json), Err(error.clone()), "{bad:?}");
+        }
+        let missing = INSPECT.replacen(&format!(r#""Id": "{ID}","#), "", 1);
+        assert_eq!(parse_inspect(&missing), Err(error));
+    }
+
+    #[test]
+    fn the_cli_s_labels_make_a_devcontainer_and_name_its_folder() {
+        let inspected = parse_inspect(INSPECT).expect("parses");
+        assert!(inspected.devcontainer);
+        assert_eq!(inspected.local_folder, Some(PathBuf::from("/home/u/p")));
+        let config_file = INSPECT.replacen(
+            r#""devcontainer.local_folder": "/home/u/p""#,
+            r#""devcontainer.config_file": "/home/u/p/.devcontainer/devcontainer.json""#,
+            1,
+        );
+        let inspected = parse_inspect(&config_file).expect("parses");
+        assert!(inspected.devcontainer);
+        assert_eq!(inspected.local_folder, None);
+        // The image's metadata label alone is inherited by every container made from it.
+        let metadata_only = INSPECT.replacen(r#""devcontainer.local_folder": "/home/u/p","#, "", 1);
+        assert!(!parse_inspect(&metadata_only).expect("parses").devcontainer);
+        let relative = INSPECT.replacen("\"/home/u/p\",", "\"p\",", 1);
+        assert_eq!(parse_inspect(&relative).expect("parses").local_folder, None);
+    }
+
+    #[test]
+    fn every_bind_mount_and_volume_is_declared_before_verification() {
+        let mut inspected = parse_inspect(INSPECT).expect("parses");
+        let at = |p: &str| EnvPath::new(p).expect("a path");
+        let declared = vec![
+            Declared::Volume {
+                name: "v".into(),
+                destination: at("/data"),
+                writable: true,
+            },
+            Declared::Bind {
+                source: PathBuf::from("/home/u/p"),
+                destination: at("/workspaces/p"),
+                writable: true,
+            },
+            Declared::Bind {
+                source: PathBuf::from("/home/u/p/sub"),
+                destination: at("/workspaces/p/sub"),
+                writable: false,
+            },
+        ];
+        assert_eq!(inspected.declared, Ok(declared.clone()));
+        // Verification drops mounts for file access, never from the declared list.
+        inspected = verify_mounts(inspected, None, 0);
+        assert!(inspected.mounts.is_empty());
+        assert_eq!(inspected.declared, Ok(declared));
+    }
+
+    #[test]
+    fn unreadable_mounts_fail_the_host_check_closed() {
+        let mounts = |list: &str| {
+            let json = format!(
+                r#"[{{"Id": "{ID}", "State": {{"Running": true}}, "Config": {{}}, "Mounts": {list}}}]"#
+            );
+            parse_inspect(&json).expect("parses").declared
+        };
+        assert_eq!(mounts("null"), Ok(Vec::new()));
+        assert_eq!(mounts("[]"), Ok(Vec::new()));
+        assert_eq!(
+            mounts(r#"[{"Type": "tmpfs", "Destination": "/tmp"}]"#),
+            Ok(Vec::new())
+        );
+        for bad in [
+            "{}",
+            r#""x""#,
+            r#"[{"Type": "bind", "Destination": "/x"}]"#,
+            r#"[{"Type": "bind", "Source": "rel", "Destination": "/x"}]"#,
+            r#"[{"Type": "bind", "Source": "/x"}]"#,
+            r#"[{"Type": "volume", "Destination": "/x"}]"#,
+            r#"[{"Source": "/x", "Destination": "/x"}]"#,
+        ] {
+            assert_eq!(mounts(bad), Err(EngineProblem::Mounts), "{bad}");
+        }
+        let json = format!(r#"[{{"Id": "{ID}", "State": {{"Running": true}}, "Config": {{}}}}]"#);
+        let inspected = parse_inspect(&json).expect("ordinary file access still works");
+        assert_eq!(inspected.declared, Err(EngineProblem::Mounts));
+    }
+
+    #[test]
+    fn host_config_settings_that_weaken_isolation_are_read() {
+        let isolation = |config: &str| {
+            parse_inspect(&inspect_with_host_config(config))
+                .expect("parses")
+                .isolation
+        };
+        assert_eq!(isolation("{}"), Ok(Isolation::default()));
+        let all = isolation(
+            r#"{"Privileged": true, "PidMode": "host", "NetworkMode": "ns:/proc/1/ns/net",
+                "IpcMode": "host", "CgroupnsMode": "host", "Devices": [{"PathOnHost": "/dev/kvm"}],
+                "CapAdd": ["SYS_ADMIN"], "SecurityOpt": ["seccomp=unconfined",
+                "apparmor:unconfined", "label=disable", "label:disable", "systempaths=unconfined",
+                "unmask=ALL", "no-new-privileges", "label=type:container_t"]}"#,
+        )
+        .expect("readable");
+        assert!(all.privileged);
+        assert_eq!(
+            all.namespaces,
+            vec![Namespace::Pid, Namespace::Network, Namespace::Ipc]
+        );
+        assert_eq!(
+            all.unconfined,
+            [
+                "seccomp=unconfined",
+                "apparmor:unconfined",
+                "label=disable",
+                "label:disable",
+                "systempaths=unconfined",
+                "unmask=ALL"
+            ]
+            .map(str::to_owned)
+            .to_vec()
+        );
+        assert!(all.devices);
+        assert_eq!(all.cap_add, vec!["SYS_ADMIN".to_owned()]);
+        // Ordinary settings, in both engines' dialects: nothing is found.
+        let plain = isolation(
+            r#"{"Privileged": false, "PidMode": "", "NetworkMode": "bridge", "IpcMode": "private",
+                "Devices": null, "CapAdd": null, "SecurityOpt": null, "CgroupnsMode": "host"}"#,
+        );
+        assert_eq!(plain, Ok(Isolation::default()));
+    }
+
+    #[test]
+    fn unreadable_host_config_fails_the_host_check_closed() {
+        let problem = Err(EngineProblem::HostConfig);
+        let without = parse_inspect(INSPECT).expect("parses");
+        assert_eq!(without.isolation, problem, "a missing HostConfig");
+        for bad in [
+            "null",
+            "[]",
+            r#""x""#,
+            r#"{"Privileged": "yes"}"#,
+            r#"{"PidMode": 1}"#,
+            r#"{"SecurityOpt": "seccomp=unconfined"}"#,
+            r#"{"SecurityOpt": [1]}"#,
+            r#"{"Devices": {}}"#,
+            r#"{"CapAdd": [true]}"#,
+        ] {
+            let inspected = parse_inspect(&inspect_with_host_config(bad)).expect("parses");
+            assert_eq!(inspected.isolation, problem, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_local_bind_volume_counts_as_a_bind_mount() {
+        assert_eq!(
+            parse_volume(
+                r#"[{"Name": "v", "Driver": "local",
+                     "Options": {"type": "none", "o": "bind", "device": "/home/u"}}]"#
+            ),
+            Some(Some(PathBuf::from("/home/u")))
+        );
+        assert_eq!(
+            parse_volume(r#"[{"Driver": "local", "Options": {"o": "rw,rbind", "device": "/x"}}]"#),
+            Some(Some(PathBuf::from("/x")))
+        );
+        assert_eq!(
+            parse_volume(r#"[{"Driver": "local", "Options": {}}]"#),
+            Some(None)
+        );
+        assert_eq!(
+            parse_volume(r#"[{"Driver": "local", "Options": null}]"#),
+            Some(None)
+        );
+        assert_eq!(
+            parse_volume(r#"[{"Driver": "nfs", "Options": {"o": "bind", "device": "/x"}}]"#),
+            Some(None)
+        );
+        // It binds something, but not a path guru can compare: unreadable.
+        assert_eq!(
+            parse_volume(r#"[{"Driver": "local", "Options": {"o": "bind", "device": "x"}}]"#),
+            None
+        );
+        assert_eq!(parse_volume("[]"), None);
+        assert_eq!(parse_volume("not json"), None);
+    }
+
+    #[test]
+    fn the_engine_s_lost_container_error_is_recognized() {
+        assert!(gone(
+            "Error: no container with name or ID \"abc\" found: no such container"
+        ));
+        assert!(gone("Error response from daemon: No such container: abc"));
+        assert!(!gone("Error: permission denied"));
+    }
+
+    #[tokio::test]
+    async fn every_exec_names_the_container_s_id() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let env = fake_env(recording_engine(dir.path()));
+        let file = dir.path().join("f");
+        std::fs::write(&file, "x").expect("write");
+        env.stat(&EnvPath::from_local(&file).expect("a path"))
+            .await
+            .expect("stats");
+        let args = std::fs::read_to_string(dir.path().join("args")).expect("the arguments");
+        let execs = args.split("\nexec\n").skip(1).count();
+        assert!(execs >= 2, "the probe and the stat: {args}");
+        for exec in args.split("\nexec\n").skip(1) {
+            let target = exec.lines().skip_while(|l| *l != "--").nth(1);
+            assert_eq!(target, Some(ID), "{exec}");
+        }
+        // The name is used only to inspect the container.
+        let named = args.lines().filter(|line| *line == "fake").count();
+        let inspects = args.lines().filter(|line| *line == "inspect").count();
+        assert_eq!(named, inspects, "{args}");
+        // A terminal's command names the id once the container is known.
+        let spec = env
+            .terminal_command(&CommandSpec::new("sh"))
+            .expect("a command");
+        let names: Vec<&std::ffi::OsStr> =
+            spec.arguments().iter().map(OsString::as_os_str).collect();
+        assert!(names.contains(&std::ffi::OsStr::new(ID)), "{names:?}");
+    }
+
+    #[tokio::test]
+    async fn a_container_made_again_under_the_same_name_is_inspected_again() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let env = fake_env(fake_engine(dir.path()));
+        let file = EnvPath::from_local(&dir.path().join("f")).expect("a path");
+        std::fs::write(dir.path().join("f"), "x").expect("write");
+        env.stat(&file).await.expect("stats");
+        let facts = env.host_facts().await.expect("facts");
+        // The container is made again: the old id is gone, and the name has a new one.
+        let new_id = "f".repeat(64);
+        std::fs::write(dir.path().join("gone"), ID).expect("write");
+        let json = std::fs::read_to_string(dir.path().join("inspect.json")).expect("read");
+        std::fs::write(dir.path().join("inspect.json"), json.replace(ID, &new_id)).expect("write");
+        let error = env
+            .stat(&file)
+            .await
+            .expect_err("the old container is gone");
+        assert_eq!(error.kind(), EnvErrorKind::Disconnected);
+        // The next use inspects the new container, with new facts.
+        env.stat(&file).await.expect("stats in the new container");
+        assert_eq!(env.inspected().await.expect("inspected").id, new_id);
+        let again = env.host_facts().await.expect("facts");
+        assert_ne!(again, facts);
+        assert!(matches!(again, HostFacts::Container(ref c) if c.id == new_id));
+    }
+
+    #[tokio::test]
+    async fn host_facts_come_from_inspect_and_are_kept_for_the_connection() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let root = dir.path().canonicalize().expect("canonical");
+        let project = root.join("project");
+        std::fs::create_dir(&project).expect("mkdir");
+        std::os::unix::fs::symlink(&project, root.join("link")).expect("link");
+        let socket = root.join("agent.sock");
+        let _listener = UnixListener::bind(&socket).expect("a socket");
+        let bound = root.join("bound");
+        std::fs::create_dir(&bound).expect("mkdir");
+        let json = serde_json::json!([{
+            "Id": ID,
+            "Name": "fake",
+            "State": {"Running": true},
+            "Config": {
+                "WorkingDir": "/",
+                "Labels": {"devcontainer.local_folder": root.join("link").to_string_lossy()},
+            },
+            "HostConfig": {"Privileged": true, "CapAdd": null},
+            "Mounts": [
+                {"Type": "bind", "Source": root.join("link").to_string_lossy(),
+                 "Destination": "/workspaces/project", "RW": true},
+                {"Type": "bind", "Source": socket.to_string_lossy(),
+                 "Destination": "/run/agent.sock", "RW": true},
+                {"Type": "volume", "Name": "data", "Destination": "/data", "RW": false},
+            ],
+        }]);
+        let engine = recording_engine(dir.path());
+        std::fs::write(dir.path().join("inspect.json"), json.to_string()).expect("write");
+        let volume = serde_json::json!([{
+            "Name": "data", "Driver": "local",
+            "Options": {"type": "none", "o": "bind", "device": bound.to_string_lossy()},
+        }]);
+        std::fs::write(dir.path().join("volume.json"), volume.to_string()).expect("write");
+        let env = fake_env(engine);
+        let facts = env.host_facts().await.expect("facts");
+        let at = |p: &str| EnvPath::new(p).expect("a path");
+        let expected = HostFacts::Container(ContainerFacts {
+            id: ID.to_owned(),
+            name: ContainerName::new("fake").expect("a name"),
+            devcontainer: true,
+            // Resolved through the link, as the mounts are.
+            project: Some(project.clone()),
+            isolation: Isolation {
+                privileged: true,
+                ..Isolation::default()
+            },
+            mounts: vec![
+                HostMount {
+                    source: project,
+                    resolved: true,
+                    socket: false,
+                    destination: at("/workspaces/project"),
+                    writable: true,
+                },
+                HostMount {
+                    source: socket,
+                    resolved: true,
+                    socket: true,
+                    destination: at("/run/agent.sock"),
+                    writable: true,
+                },
+                HostMount {
+                    source: bound,
+                    resolved: true,
+                    socket: false,
+                    destination: at("/data"),
+                    writable: false,
+                },
+            ],
+        });
+        assert_eq!(facts, expected);
+        // Kept for the connection: the engine is not asked again.
+        let asked = |dir: &std::path::Path| {
+            std::fs::read_to_string(dir.join("args"))
+                .expect("the arguments")
+                .lines()
+                .filter(|l| *l == "volume")
+                .count()
+        };
+        assert_eq!(asked(dir.path()), 1);
+        assert_eq!(env.host_facts().await.expect("facts"), expected);
+        assert_eq!(asked(dir.path()), 1);
+        // A new connection is checked again.
+        env.disconnect().await;
+        assert_eq!(env.host_facts().await.expect("facts"), expected);
+        assert_eq!(asked(dir.path()), 2);
+    }
+
+    #[tokio::test]
+    async fn host_facts_fail_closed_on_an_unreadable_report() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        // `fake_engine`'s report has an empty HostConfig; this one has none.
+        let json = format!(
+            r#"[{{"Id":"{ID}","State":{{"Running":true}},"Config":{{"WorkingDir":"/"}},"Mounts":[]}}]"#
+        );
+        let env = fake_env(fake_engine_inspecting(dir.path(), &json));
+        let error = env.host_facts().await.expect_err("no facts");
+        assert_eq!(error.op(), EnvOp::HostCheck);
+        assert_eq!(
+            error.check_failure(),
+            Some(&CheckFailure::Engine(EngineProblem::HostConfig))
+        );
+        // A volume the engine cannot describe fails it too.
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let json = format!(
+            r#"[{{"Id":"{ID}","State":{{"Running":true}},"Config":{{}},"HostConfig":{{}},
+                "Mounts":[{{"Type":"volume","Name":"v","Destination":"/v"}}]}}]"#
+        );
+        let env = fake_env(fake_engine_inspecting(dir.path(), &json));
+        std::fs::write(dir.path().join("volume.json"), "[]").expect("write");
+        let error = env.host_facts().await.expect_err("no facts");
+        assert_eq!(
+            error.check_failure(),
+            Some(&CheckFailure::Engine(EngineProblem::Volume))
+        );
     }
 
     #[test]

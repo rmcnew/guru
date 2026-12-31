@@ -23,6 +23,60 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
 use super::{DirEntry, FileKind};
 
+/// Resolves a path on this machine as far as it exists (plan agent-protection §5.7): the
+/// longest prefix that exists is made canonical, and the rest of the components are appended,
+/// `..` taking one off, without touching the file system. A path that does not exist yet,
+/// such as `~/.cache/guru` or a socket under a linked `/var/run`, is then in the same form as
+/// the canonical paths it is compared with.
+///
+/// Returns the path and whether it was resolved: when a prefix cannot be read (`EACCES`, a
+/// loop of links), the path is only normalized, and `false` says so. It blocks; callers run it
+/// with `spawn_blocking`, or at startup.
+pub(crate) fn resolve_near(path: &Path) -> (PathBuf, bool) {
+    use std::path::Component;
+    let parts: Vec<Component<'_>> = path.components().collect();
+    for keep in (1..=parts.len()).rev() {
+        let prefix: PathBuf = parts.iter().take(keep).collect();
+        match std::fs::canonicalize(&prefix) {
+            Ok(mut resolved) => {
+                for part in parts.iter().skip(keep) {
+                    match part {
+                        Component::ParentDir => {
+                            resolved.pop();
+                        }
+                        Component::Normal(name) => resolved.push(name),
+                        Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+                    }
+                }
+                return (resolved, true);
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(_) => break,
+        }
+    }
+    (normalized(path), false)
+}
+
+/// `path` with `.` left out and `..` taking a component off, without the file system.
+fn normalized(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Why the host path cannot be used.
 #[derive(Debug)]
 pub(super) enum HostError {
@@ -503,6 +557,32 @@ mod tests {
     use std::io::{Read, Write};
 
     use super::*;
+
+    #[test]
+    fn resolve_near_resolves_links_and_appends_missing_components() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let root = dir.path().canonicalize().expect("canonical");
+        std::fs::create_dir(root.join("real")).expect("mkdir");
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).expect("link");
+        // Through a link, to a path that does not exist yet.
+        let (resolved, ok) = resolve_near(&root.join("link/missing/../sock"));
+        assert!(ok);
+        assert_eq!(resolved, root.join("real/sock"));
+        // An existing path is canonical.
+        assert_eq!(resolve_near(&root.join("link")), (root.join("real"), true));
+        assert_eq!(resolve_near(Path::new("/")), (PathBuf::from("/"), true));
+    }
+
+    #[test]
+    fn resolve_near_keeps_a_loop_of_links_normalized_and_says_so() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let root = dir.path().canonicalize().expect("canonical");
+        std::os::unix::fs::symlink(root.join("b"), root.join("a")).expect("link");
+        std::os::unix::fs::symlink(root.join("a"), root.join("b")).expect("link");
+        let (resolved, ok) = resolve_near(&root.join("a/./x"));
+        assert!(!ok);
+        assert_eq!(resolved, root.join("a/x"));
+    }
 
     fn beneath(root: &Path, rest: &str) -> Beneath {
         Beneath::new(root, rest.as_bytes()).expect("a path")

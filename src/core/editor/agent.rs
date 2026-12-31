@@ -2,7 +2,9 @@
 //! prompt, `:Agent`, and the requests of agents that the user decides.
 //!
 //! Each session is one agent process, started by the ACP service in the project's
-//! environment (design D24) with the tab page's working directory as the project root. The
+//! environment (design D24) with the tab page's working directory as the project root. That
+//! environment is a container or an SSH host: `:Agent new` refuses a local working directory
+//! before it makes anything (plan agent-protection E1). The
 //! pane is a right-hand panel of two windows: the transcript, a read-only Markdown buffer that
 //! guru renders from the session's [`Transcript`], and the prompt below it, an ordinary buffer
 //! edited with every Vim command. The transcript window's status line is the session's header,
@@ -16,6 +18,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::core::agent::config::{AgentConfig, DEFAULT_AGENT, ReviewPolicy};
+use crate::core::agent::placement::{Acknowledged, AgentHost, Finding, PlacementError};
 use crate::core::agent::protocol::{
     AgentCommand, AgentEvent, AgentInfo, AgentRequest, AuthMethod, PermissionKind,
     PermissionOption, Place, PromptBlock, Reply, RequestId, SessionId, SessionUpdate, TerminalSpec,
@@ -29,7 +32,7 @@ use crate::core::layout::Direction;
 use crate::core::location::{EnvId, EnvPath, Location};
 use crate::core::options::{OptionId, OptionValue};
 use crate::core::picker::{PickTarget, PickerItem, PickerSource};
-use crate::core::text::{ByteCol, LineIdx, Position, Text};
+use crate::core::text::{ByteCol, LineIdx, Position, Text, make_visible};
 
 use super::Editor;
 use super::buflist::ReturnColumn;
@@ -72,10 +75,15 @@ pub(super) enum SessionState {
 pub(super) enum Attachment {
     /// A file, or some of its lines (1-based, inclusive).
     File {
+        /// The buffer's file.
         location: Location,
         lines: Option<(usize, usize)>,
+        /// The file's path where the agent runs: its own, or the container path of a local
+        /// file in the container's bind mount; `None` if the agent cannot reach it, and its
+        /// text goes with its name (plan agent-protection §5.10).
+        reach: Option<EnvPath>,
     },
-    /// A buffer's diagnostics, as text.
+    /// A buffer's diagnostics, as text: `location` names the file as the agent knows it.
     Diagnostics { location: Location, text: String },
 }
 
@@ -83,8 +91,15 @@ impl Attachment {
     /// The attachment as the prompt window and the transcript name it.
     fn label(&self, root: &EnvPath) -> String {
         match self {
-            Attachment::File { location, lines } => {
-                let name = relative(root, &location.path);
+            Attachment::File {
+                location,
+                lines,
+                reach,
+            } => {
+                let name = match reach {
+                    Some(path) => relative(root, path),
+                    None => location.to_string(),
+                };
                 match lines {
                     Some((first, last)) => format!("{name}:{first}-{last}"),
                     None => name,
@@ -94,6 +109,22 @@ impl Attachment {
                 format!("{} (diagnostics)", relative(root, &location.path))
             }
         }
+    }
+}
+
+/// A file the agent cannot reach, as prompt text: its name, and its text if guru has it.
+fn unreachable_file(
+    location: &Location,
+    lines: Option<(usize, usize)>,
+    text: Option<String>,
+) -> String {
+    let name = match lines {
+        Some((first, last)) => format!("{location}, lines {first}-{last}"),
+        None => location.to_string(),
+    };
+    match text {
+        Some(text) => format!("The file {name}, which you cannot open:\n{text}"),
+        None => format!("The file {name}, which you cannot open, could not be read."),
     }
 }
 
@@ -110,12 +141,47 @@ pub(super) fn relative(root: &EnvPath, path: &EnvPath) -> String {
     }
 }
 
+/// The most findings the question about a container lists; the transcript has them all.
+const HOST_QUESTION_FINDINGS: usize = 8;
+
+/// The question about a container's findings (plan agent-protection §4.5): the riskiest
+/// first, at most [`HOST_QUESTION_FINDINGS`] and fewer on a short screen, so that the
+/// container's name and the choices always fit.
+fn host_question_message(host: &AgentHost, findings: &[Finding], height: u16) -> String {
+    // The first line, the last two, and the choices take four rows.
+    let room = usize::from(height)
+        .saturating_sub(4)
+        .clamp(1, HOST_QUESTION_FINDINGS);
+    // A line saying how many more takes the place of one finding.
+    let shown = if findings.len() > room {
+        room.saturating_sub(1).max(1)
+    } else {
+        findings.len()
+    };
+    let mut message = format!("{host} weakens its isolation from this machine:");
+    for finding in findings.iter().take(shown) {
+        message.push_str(&format!("\n  - {finding}"));
+    }
+    let more = findings.len().saturating_sub(shown);
+    if more > 0 {
+        message.push_str(&format!("\n  … and {more} more (see the agent transcript)"));
+    }
+    message.push_str("\nAn agent there may reach this machine with your access.");
+    message
+}
+
+/// Whether a question has no meaning once its session's agent is stopped or started again.
+fn moot_when_gone(question: &Question) -> bool {
+    matches!(question, Question::SignIn { .. } | Question::Host { .. })
+}
+
 /// One agent session.
 #[derive(Debug)]
 pub(super) struct Session {
     pub(super) id: SessionId,
     pub(super) config: Arc<AgentConfig>,
-    pub(super) env: EnvId,
+    /// Where the agent runs: never the local machine (plan agent-protection §5.2).
+    pub(super) env: AgentHost,
     pub(super) root: EnvPath,
     pub(super) state: SessionState,
     pub(super) info: Option<AgentInfo>,
@@ -220,6 +286,14 @@ pub(super) enum Question {
         turn: u64,
         path: EnvPath,
     },
+    /// The container's isolation is weakened: refuse, or start the agent anyway (plan
+    /// agent-protection §5.8).
+    Host {
+        session: SessionId,
+        host: AgentHost,
+        container_id: String,
+        findings: Vec<Finding>,
+    },
 }
 
 impl Question {
@@ -233,7 +307,8 @@ impl Question {
             | Question::SignIn { session, .. }
             | Question::TurnEnded { session, .. }
             | Question::CleanStart { session, .. }
-            | Question::RestoreChanged { session, .. } => *session,
+            | Question::RestoreChanged { session, .. }
+            | Question::Host { session, .. } => *session,
         }
     }
 
@@ -274,6 +349,10 @@ pub(super) struct AgentState {
     pub(super) questions: std::collections::VecDeque<Question>,
     /// The writes, reviews, and restores in progress (see `agent_edit`).
     pub(super) edits: super::agent_edit::EditState,
+    /// The id of the container each host was last seen to be (plan agent-protection §5.8).
+    host_containers: HashMap<AgentHost, String>,
+    /// The findings the user started an agent anyway with, by container id, until guru exits.
+    acknowledged: HashMap<String, Vec<Finding>>,
 }
 
 impl AgentState {
@@ -290,6 +369,17 @@ impl AgentState {
 
     pub(super) fn session_mut(&mut self, id: SessionId) -> Option<&mut Session> {
         self.sessions.iter_mut().find(|s| s.id == id)
+    }
+
+    /// The user's "Start anyway" for the container `host` was last seen to be, if any: the
+    /// host check allows it only for that container's id (plan agent-protection §5.8).
+    fn acknowledgement(&self, host: &AgentHost) -> Option<Acknowledged> {
+        let container_id = self.host_containers.get(host)?;
+        let findings = self.acknowledged.get(container_id)?;
+        Some(Acknowledged {
+            container_id: container_id.clone(),
+            findings: findings.clone(),
+        })
     }
 
     /// The session whose transcript or prompt `buffer` is.
@@ -349,6 +439,13 @@ impl Editor {
             self.error("guru: the working directory is not known");
             return;
         };
+        // Agents never run in the local environment (plan agent-protection E1): refused
+        // before anything is made.
+        let Ok(host) = AgentHost::try_from(root.env.clone()) else {
+            let message = self.local_agent_message(&root);
+            self.error(message);
+            return;
+        };
         self.agents.next_session += 1;
         let id = SessionId(self.agents.next_session);
         let transcript_buffer = self.new_transcript_buffer();
@@ -366,7 +463,7 @@ impl Editor {
         self.agents.sessions.push(Session {
             id,
             config: Arc::clone(&config),
-            env: root.env.clone(),
+            env: host.clone(),
             root: root.path.clone(),
             state: SessionState::Starting,
             info: None,
@@ -388,13 +485,37 @@ impl Editor {
             .push(Effect::Agent(Box::new(AgentCommand::Start {
                 session: id,
                 start: Box::new(crate::core::agent::protocol::StartRequest {
+                    acknowledged: self.agents.acknowledgement(&host),
                     config,
-                    env: root.env,
+                    env: host,
                     root: root.path,
                     resume: None,
                 }),
             })));
         self.agent_show(id, true);
+    }
+
+    /// Why an agent cannot start in the local working directory `cwd`, and what to do: when
+    /// the current buffer is a remote file, how to move the tab page's working directory to
+    /// it, since the working directory decides where agents run (design D24).
+    fn local_agent_message(&self, cwd: &Location) -> String {
+        let remote_dir = self
+            .current_buffer()
+            .and_then(|b| b.location())
+            .filter(|l| !l.env.is_local())
+            .and_then(|l| Some(Location::new(l.env.clone(), l.path.parent()?)));
+        match remote_dir {
+            Some(dir) => format!(
+                "guru: the working directory is local ({}); :tcd {} runs agents in {}",
+                make_visible(&cwd.to_string()),
+                make_visible(&dir.to_string()),
+                dir.env
+            ),
+            None => format!(
+                "guru: {}: open the project with :Container up or :Remote ssh",
+                PlacementError::Local
+            ),
+        }
     }
 
     /// Makes a buffer for a transcript: read-only Markdown, filled by `collect_agent`.
@@ -487,10 +608,14 @@ impl Editor {
             turn: session.last_turn,
             text: format!("restarting {}", session.config.name),
         });
+        let host = session.env.clone();
+        let config = Arc::clone(&session.config);
+        let root = session.root.clone();
         let start = crate::core::agent::protocol::StartRequest {
-            config: Arc::clone(&session.config),
-            env: session.env.clone(),
-            root: session.root.clone(),
+            acknowledged: self.agents.acknowledgement(&host),
+            config,
+            env: host,
+            root,
             resume,
         };
         self.drop_agent_questions(id);
@@ -510,8 +635,9 @@ impl Editor {
         for question in questions {
             if question.session() == id && question.request().is_some() {
                 self.reply_dropped(&question);
-            } else if question.session() == id && matches!(question, Question::SignIn { .. }) {
-                // Signing in is moot once the agent is gone.
+            } else if question.session() == id && moot_when_gone(&question) {
+                // Signing in, or starting despite the findings, is moot once the agent is
+                // stopped or started again.
             } else {
                 kept.push_back(question);
             }
@@ -519,12 +645,96 @@ impl Editor {
         self.agents.questions = kept;
         let asked = matches!(
             &self.prompt,
-            Some((_, PromptPurpose::Agent(q))) if q.session() == id && q.request().is_some()
+            Some((_, PromptPurpose::Agent(q)))
+                if q.session() == id && (q.request().is_some() || moot_when_gone(q))
         );
         if asked && let Some((_, PromptPurpose::Agent(question))) = self.prompt.take() {
             self.reply_dropped(&question);
             self.redraw = true;
         }
+    }
+
+    /// Records the findings of a container whose isolation is weakened, and asks whether to
+    /// start the agent anyway (plan agent-protection §5.8).
+    fn agent_host_question(
+        &mut self,
+        id: SessionId,
+        host: AgentHost,
+        container_id: String,
+        findings: Vec<Finding>,
+    ) {
+        if !self
+            .agents
+            .session(id)
+            .is_some_and(|s| s.state == SessionState::Starting)
+        {
+            return;
+        }
+        self.agent_note(
+            id,
+            format!("{host} weakens its isolation from this machine:"),
+        );
+        for finding in &findings {
+            self.agent_note(id, format!("  - {finding}"));
+        }
+        self.agents
+            .host_containers
+            .insert(host.clone(), container_id.clone());
+        self.agents.questions.push_back(Question::Host {
+            session: id,
+            host,
+            container_id,
+            findings,
+        });
+    }
+
+    /// The user answered the question about a container's findings: refused, the session
+    /// fails; started anyway, the answer is kept for the container's id and the agent starts.
+    fn agent_host_answered(
+        &mut self,
+        id: SessionId,
+        host: AgentHost,
+        container_id: String,
+        findings: Vec<Finding>,
+        start: bool,
+    ) {
+        let Some(session) = self
+            .agents
+            .session(id)
+            .filter(|s| s.state == SessionState::Starting)
+        else {
+            return;
+        };
+        if !start {
+            let error = PlacementError::Refused { host, findings };
+            let text = error.to_string();
+            if let Some(session) = self.agents.session_mut(id) {
+                session.state = SessionState::Failed(text.clone());
+                session.reset_turn();
+            }
+            self.agent_note(id, text.clone());
+            let name = self.agent_name(id);
+            self.error(format!("guru: agent {name}: {text}"));
+            return;
+        }
+        let resume = session.info.as_ref().map(|i| i.session_id.clone());
+        let start = crate::core::agent::protocol::StartRequest {
+            config: Arc::clone(&session.config),
+            env: host,
+            root: session.root.clone(),
+            resume,
+            acknowledged: Some(Acknowledged {
+                container_id: container_id.clone(),
+                findings: findings.clone(),
+            }),
+        };
+        self.agents.acknowledged.insert(container_id, findings);
+        self.agent_note(id, "starting anyway");
+        self.effects
+            .push(Effect::Agent(Box::new(AgentCommand::Start {
+                session: id,
+                start: Box::new(start),
+            })));
     }
 
     fn reply_dropped(&mut self, question: &Question) {
@@ -585,15 +795,24 @@ impl Editor {
                     session.transcript.push(Entry::Note { turn: 0, text });
                 }
             }
-            AgentEvent::StartFailed { error, .. } => {
+            AgentEvent::StartFailed { error, details, .. } => {
                 if let Some(session) = self.agents.session_mut(id) {
                     session.state = SessionState::Failed(error.clone());
                     session.reset_turn();
                 }
                 self.agent_note(id, format!("could not start: {error}"));
+                for line in details {
+                    self.agent_note(id, line);
+                }
                 let name = self.agent_name(id);
                 self.error(format!("guru: agent {name}: {error}"));
             }
+            AgentEvent::HostQuestion {
+                host,
+                container_id,
+                findings,
+                ..
+            } => self.agent_host_question(id, host, container_id, findings),
             AgentEvent::AuthRequired {
                 methods, command, ..
             } => {
@@ -779,7 +998,7 @@ impl Editor {
     /// Checks the loaded buffers of a session's environment for changes a command made
     /// (`:checktime`, design §16.3).
     fn agent_checktime(&mut self, id: SessionId) {
-        let Some(env) = self.agents.session(id).map(|s| s.env.clone()) else {
+        let Some(env) = self.agents.session(id).map(|s| s.env.as_env_id().clone()) else {
             return;
         };
         let buffers: Vec<BufferId> = self.buffers.keys().collect();
@@ -933,11 +1152,17 @@ impl Editor {
         line: Option<u32>,
         limit: Option<u32>,
     ) {
-        let Some(env) = self.agents.session(id).map(|s| s.env.clone()) else {
+        let Some(env) = self.agents.session(id).map(|s| s.env.as_env_id().clone()) else {
             return;
         };
         let location = Location::new(env, path.clone());
-        if let Some(content) = self.buffer_content(&location) {
+        // A file in a container's bind mount may be open under its local name only (plan
+        // agent-protection §5.10).
+        let content = self.buffer_content(&location).or_else(|| {
+            self.agent_local_name(&location)
+                .and_then(|local| self.buffer_content(&local))
+        });
+        if let Some(content) = content {
             let text = select_lines(&content, line, limit);
             self.agent_reply(id, rid, Reply::Content(text));
         } else {
@@ -1070,7 +1295,7 @@ impl Editor {
                 ..
             } => {
                 let mut message = format!("{who} wants to write {path}");
-                let location = Location::new(session.env.clone(), path.clone());
+                let location = Location::new(session.env.as_env_id().clone(), path.clone());
                 let lines = content.lines().count();
                 match self.buffer_content(&location) {
                     Some(old) => {
@@ -1087,13 +1312,30 @@ impl Editor {
                 }
                 (message, choices)
             }
-            Question::Keep { path, .. } => (
-                format!(
-                    "{who} wrote {path}, which has unsaved changes of yours.\nKeep yours \
-                     (the agent's write fails), or take the agent's (your changes are lost)?"
-                ),
-                vec![choice("Yours"), choice("Agent's")],
-            ),
+            Question::Keep { path, .. } => {
+                // The changes may be in the file's buffer on this machine only (plan
+                // agent-protection §5.10), which keeps them in its history.
+                let location = Location::new(session.env.as_env_id().clone(), path.clone());
+                let theirs = self.agent_buffer_of(&location).is_some_and(|b| {
+                    self.buffers.get(b).is_some_and(|b| b.is_modified())
+                        && !self.agents.edits.is_agents(b)
+                });
+                let local = self
+                    .agent_local_name(&location)
+                    .filter(|l| !theirs && self.agent_buffer_of(l).is_some());
+                let message = match local {
+                    Some(local) => format!(
+                        "{who} wrote {path}, which is open on this machine as {local}, with \
+                         unsaved changes of yours.\nKeep yours (the agent's write fails), or \
+                         take the agent's (u in that buffer brings yours back)?"
+                    ),
+                    None => format!(
+                        "{who} wrote {path}, which has unsaved changes of yours.\nKeep yours \
+                         (the agent's write fails), or take the agent's (your changes are lost)?"
+                    ),
+                };
+                (message, vec![choice("Yours"), choice("Agent's")])
+            }
             Question::Command { spec, .. } => {
                 let message = format!(
                     "{who} wants to run: {}\nin {}\nSession allows its commands for the session.",
@@ -1168,6 +1410,10 @@ impl Editor {
                      version from before the turn anyway?"
                 ),
                 vec![choice("Keep it"), choice("Restore")],
+            ),
+            Question::Host { host, findings, .. } => (
+                host_question_message(host, findings, self.screen_size().1),
+                vec![choice("Refuse"), choice("Start anyway")],
             ),
         };
         Some(Prompt { message, choices })
@@ -1334,6 +1580,12 @@ impl Editor {
                 turn,
                 path,
             } => self.agent_restore_answered(session, turn, &path, picked == 1),
+            Question::Host {
+                session,
+                host,
+                container_id,
+                findings,
+            } => self.agent_host_answered(session, host, container_id, findings, picked == 1),
         }
         self.agent_header(id);
     }
@@ -1358,7 +1610,7 @@ impl Editor {
                 // where others could read them. `ssh -t` can carry them only on its command
                 // line, so on an SSH host the agent's sign-in gets only the variables the
                 // agent names for it (review M8 H-5).
-                let ssh = matches!(session.env, EnvId::Ssh(_));
+                let ssh = matches!(session.env.as_env_id(), EnvId::Ssh(_));
                 let withheld = ssh && !session.config.environment.is_empty();
                 let environment: Vec<(String, String)> = session
                     .config
@@ -1374,7 +1626,7 @@ impl Editor {
                     .map(|w| shell_word(w))
                     .collect::<Vec<_>>()
                     .join(" ");
-                let place = Location::new(session.env.clone(), session.root.clone());
+                let (host, root) = (session.env.clone(), session.root.clone());
                 if withheld {
                     let name = session.config.name.clone();
                     self.agent_note(
@@ -1386,7 +1638,7 @@ impl Editor {
                     );
                 }
                 self.agent_note(id, format!("signing in in the terminal: {line}"));
-                self.start_agent_shell(line, environment, place, id, method.id.clone());
+                self.start_agent_shell(line, environment, host, root, id, method.id.clone());
             }
         }
     }
@@ -1798,7 +2050,7 @@ impl Editor {
                     s.id,
                     s.name(),
                     state_word(s, false),
-                    Location::new(s.env.clone(), s.root.clone())
+                    Location::new(s.env.as_env_id().clone(), s.root.clone())
                 ),
                 target: PickTarget::AgentSession(s.id.0),
             })
@@ -1902,7 +2154,24 @@ impl Editor {
             self.error("guru: :Agent add attaches a file's buffer");
             return;
         };
+        let Some(env) = self.agents.session(id).map(|s| s.env.as_env_id().clone()) else {
+            return;
+        };
+        // The agent knows a local file in its container's bind mount by its container path
+        // (plan agent-protection §5.10).
+        let reach = if location.env == env {
+            Some(location.path.clone())
+        } else if location.env.is_local() {
+            self.env_info(&env)
+                .and_then(|info| info.container_path(&location.path))
+        } else {
+            None
+        };
         let attachment = if diagnostics {
+            let location = match &reach {
+                Some(path) => Location::new(env, path.clone()),
+                None => location,
+            };
             let list: Vec<String> = self
                 .lsp
                 .diagnostics
@@ -1934,6 +2203,7 @@ impl Editor {
             Attachment::File {
                 location,
                 lines: lines.map(|(a, b)| (a.get() + 1, b.get() + 1)),
+                reach,
             }
         };
         let Some(session) = self.agents.session_mut(id) else {
@@ -1980,16 +2250,25 @@ impl Editor {
             self.error("guru: the prompt is empty");
             return;
         }
-        let (env, root) = (session.env.clone(), session.root.clone());
+        let (env, root) = (session.env.as_env_id().clone(), session.root.clone());
+        // Local buffers of files in a container's bind mount count too (plan
+        // agent-protection §5.10).
+        let info = self.env_info(&env);
+        let in_project = |l: &Location| {
+            let path = if l.env == env {
+                Some(std::borrow::Cow::Borrowed(&l.path))
+            } else if l.env.is_local() {
+                info.and_then(|i| i.container_path(&l.path))
+                    .map(std::borrow::Cow::Owned)
+            } else {
+                None
+            };
+            path.is_some_and(|p| crate::core::tree::is_within(&p, &root))
+        };
         let unsaved: Vec<BufferId> = self
             .buffers
             .iter()
-            .filter(|(_, b)| {
-                b.is_modified()
-                    && b.location().is_some_and(|l| {
-                        l.env == env && crate::core::tree::is_within(&l.path, &root)
-                    })
-            })
+            .filter(|(_, b)| b.is_modified() && b.location().is_some_and(in_project))
             .map(|(id, _)| id)
             .collect();
         if unsaved.is_empty() {
@@ -2026,29 +2305,33 @@ impl Editor {
         for attachment in &attachments {
             labels.push(attachment.label(&root));
             match attachment {
-                Attachment::File { location, lines } => {
+                Attachment::File {
+                    location,
+                    lines,
+                    reach,
+                } => {
                     let content = self.buffer_content(location);
-                    match content {
-                        Some(content) => {
-                            let text = match lines {
-                                Some((first, last)) => select_lines(
-                                    &content,
-                                    u32::try_from(*first).ok(),
-                                    u32::try_from(last.saturating_sub(*first) + 1).ok(),
-                                ),
-                                None => content,
-                            };
-                            blocks.push(PromptBlock::Resource {
-                                path: location.path.clone(),
-                                lines: *lines,
-                                text,
-                            });
-                        }
-                        None => blocks.push(PromptBlock::Link {
-                            path: location.path.clone(),
-                            name: relative(&root, &location.path),
-                        }),
-                    }
+                    let text = content.map(|content| match lines {
+                        Some((first, last)) => select_lines(
+                            &content,
+                            u32::try_from(*first).ok(),
+                            u32::try_from(last.saturating_sub(*first) + 1).ok(),
+                        ),
+                        None => content,
+                    });
+                    blocks.push(match (text, reach) {
+                        (Some(text), Some(path)) => PromptBlock::Resource {
+                            path: path.clone(),
+                            lines: *lines,
+                            text,
+                        },
+                        (None, Some(path)) => PromptBlock::Link {
+                            path: path.clone(),
+                            name: relative(&root, path),
+                        },
+                        // Never a link the agent cannot follow.
+                        (text, None) => PromptBlock::Text(unreachable_file(location, *lines, text)),
+                    });
                 }
                 Attachment::Diagnostics { location, text } => {
                     blocks.push(PromptBlock::Text(format!(

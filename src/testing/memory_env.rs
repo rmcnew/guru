@@ -9,6 +9,7 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
 
+use crate::core::agent::placement::{HostFacts, LocalDirs};
 use crate::env::{
     ByteStream, Child, ChildControl, ChildOutput, ChildStdin, CommandSpec, DirEntry, EnvError,
     EnvErrorKind, EnvId, EnvInfo, EnvOp, EnvPath, Environment, FileKind, FileStat, MAX_SYMLINKS,
@@ -138,6 +139,11 @@ struct State {
     idle: Option<Duration>,
     /// How many times `disconnect` was called.
     disconnects: usize,
+    /// What `agent_host_facts` reports: unless set, the local machine's facts for the local
+    /// id, and an error for any other.
+    host_facts: Option<HostFacts>,
+    /// How many times `agent_host_facts` was called.
+    host_checks: usize,
 }
 
 impl State {
@@ -295,6 +301,18 @@ impl MemoryEnv {
         let env = Self::new();
         env.lock().id = id;
         env
+    }
+
+    /// Makes [`Environment::agent_host_facts`] report `facts`, as an SSH host's probes or a
+    /// container's engine would (plan agent-protection §5.4).
+    pub fn set_host_facts(&self, facts: HostFacts) {
+        self.lock().host_facts = Some(facts);
+    }
+
+    /// How many times [`Environment::agent_host_facts`] was called.
+    #[must_use]
+    pub fn host_checks(&self) -> usize {
+        self.lock().host_checks
     }
 
     /// Makes `stat` report no modification times, as a container's files outside its bind
@@ -753,6 +771,31 @@ impl Environment for MemoryEnv {
 
     fn idle_for(&self, _now: Instant) -> Option<Duration> {
         self.lock().idle
+    }
+
+    fn agent_host_facts<'a>(
+        &'a self,
+        _local: &'a LocalDirs,
+    ) -> BoxFuture<'a, Result<HostFacts, EnvError>> {
+        let facts = {
+            let mut state = self.lock();
+            state.host_checks += 1;
+            match (&state.host_facts, &state.id) {
+                (Some(facts), _) => Ok(facts.clone()),
+                (None, EnvId::Local) => Ok(HostFacts::Local),
+                (None, _) => Err(EnvError::new(
+                    EnvOp::HostCheck,
+                    None,
+                    EnvErrorKind::Other,
+                    "no facts were set for this environment",
+                )),
+            }
+        };
+        async move {
+            self.delay().await;
+            facts
+        }
+        .boxed()
     }
 
     fn read_stream<'a>(&'a self, path: &'a EnvPath) -> BoxFuture<'a, Result<ByteStream, EnvError>> {

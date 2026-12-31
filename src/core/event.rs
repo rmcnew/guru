@@ -6,11 +6,16 @@
 use std::fmt;
 use std::time::Duration;
 
+use contracts::requires;
+
+use crate::core::agent::placement::AgentHost;
+
 use crate::core::buffer::{BufferId, FileMetadata, Fingerprint, Revision, SaveFormat};
 use crate::core::keymap::{KeyInput, MapDefinition};
 use crate::core::location::{EnvPath, Location};
 use crate::core::options::{OptionId, OptionValue};
 use crate::core::text::{Text, Transaction};
+use crate::core::violation;
 
 /// Input from the terminal, already decoded by the UI layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -499,6 +504,9 @@ pub struct ShellJob {
     /// Variables set for the command, in addition to guru's own environment: an agent's
     /// `environment` while the user signs in to it (design §16.2).
     pub environment: Vec<(String, String)>,
+    /// Who asked for it: the boundaries that run it check an agent's sign-in with
+    /// [`check_shell_job`].
+    pub origin: ShellOrigin,
 }
 
 impl std::fmt::Debug for ShellJob {
@@ -506,6 +514,7 @@ impl std::fmt::Debug for ShellJob {
         let names: Vec<&str> = self.environment.iter().map(|(k, _)| k.as_str()).collect();
         f.debug_struct("ShellJob")
             .field("id", &self.id)
+            .field("origin", &self.origin)
             .field("env", &self.env)
             .field("cwd", &self.cwd)
             .field("shell", &self.shell)
@@ -513,6 +522,84 @@ impl std::fmt::Debug for ShellJob {
             .field("mode", &self.mode)
             .field("environment", &names)
             .finish()
+    }
+}
+
+/// Who asked for a shell job.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ShellOrigin {
+    /// The user, with a command of their own: `:!`, `:shell`, a filter, `K`.
+    #[default]
+    User,
+    /// An agent's sign-in in the terminal (design §16.2), which runs the agent's own program
+    /// where the agent runs: never on the local machine (plan agent-protection E7).
+    AgentSignIn(AgentHost),
+}
+
+/// The contract's message, shared by the helper and the check in the body.
+const AGENT_JOB: &str = "an agent's sign-in runs only where the agent runs";
+
+/// Whether `job` runs where its origin allows.
+fn runs_in_place(job: &ShellJob) -> bool {
+    match &job.origin {
+        ShellOrigin::User => true,
+        ShellOrigin::AgentSignIn(host) => job.env == *host.as_env_id() && !job.env.is_local(),
+    }
+}
+
+/// The contract of [`check_shell_job`].
+#[requires(
+    runs_in_place(job),
+    "an agent's sign-in runs only where the agent runs"
+)]
+fn check_agent_job(job: &ShellJob) {
+    let _ = job;
+}
+
+/// Checks that a shell job runs where its origin allows: an agent's sign-in only in the
+/// agent's environment, which is never the local machine (plan agent-protection E7).
+///
+/// The event loop calls it before it hands the terminal over, and the job runner before it
+/// starts a job, so that a bug in the core cannot run an agent's program here.
+///
+/// # Errors
+///
+/// Returns the message that ends the job if an agent's sign-in would run anywhere else.
+///
+/// # Panics
+///
+/// Panics in debug and test builds if it would (contract violation).
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use guru::core::agent::placement::AgentHost;
+/// use guru::core::event::{check_shell_job, ShellJob, ShellMode, ShellOrigin};
+/// use guru::core::location::EnvId;
+///
+/// let host = AgentHost::try_from("ssh://build-01".parse::<EnvId>()?)?;
+/// let job = ShellJob {
+///     id: 1,
+///     env: host.as_env_id().clone(),
+///     cwd: None,
+///     shell: "sh".into(),
+///     command: Some("claude /login".into()),
+///     mode: ShellMode::Terminal { prompt: true },
+///     environment: Vec::new(),
+///     origin: ShellOrigin::AgentSignIn(host),
+/// };
+/// check_shell_job(&job)?;
+/// # Ok(())
+/// # }
+/// ```
+pub fn check_shell_job(job: &ShellJob) -> Result<(), String> {
+    check_agent_job(job);
+    if runs_in_place(job) {
+        Ok(())
+    } else {
+        violation::report("check_shell_job", AGENT_JOB);
+        Err(format!("guru: {AGENT_JOB}"))
     }
 }
 
@@ -1092,6 +1179,54 @@ pub enum Effect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::location::EnvId;
+
+    fn sign_in(env: &str, host: &str) -> ShellJob {
+        let host = AgentHost::try_from(host.parse::<EnvId>().expect("an id")).expect("a host");
+        ShellJob {
+            id: 1,
+            env: env.parse().expect("an id"),
+            cwd: None,
+            shell: "sh".into(),
+            command: Some("agent --login".into()),
+            mode: ShellMode::Terminal { prompt: true },
+            environment: Vec::new(),
+            origin: ShellOrigin::AgentSignIn(host),
+        }
+    }
+
+    #[test]
+    fn check_shell_job_accepts_a_sign_in_where_the_agent_runs_and_the_users_commands() {
+        assert_eq!(
+            check_shell_job(&sign_in("container://app", "container://app")),
+            Ok(())
+        );
+        let user = ShellJob {
+            origin: ShellOrigin::User,
+            ..sign_in("local", "container://app")
+        };
+        assert_eq!(check_shell_job(&user), Ok(()));
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "contracts are checked only with debug assertions"
+    )]
+    #[should_panic(expected = "an agent's sign-in runs only where the agent runs")]
+    fn check_shell_job_refuses_a_local_agent_sign_in() {
+        let _ = check_shell_job(&sign_in("local", "ssh://build-01"));
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "contracts are checked only with debug assertions"
+    )]
+    #[should_panic(expected = "an agent's sign-in runs only where the agent runs")]
+    fn check_shell_job_refuses_a_sign_in_in_another_environment() {
+        let _ = check_shell_job(&sign_in("container://other", "container://app"));
+    }
 
     /// Review M6 L-2: the approved copy of a project configuration stays out of debug output
     /// and logs, as the configuration itself does.

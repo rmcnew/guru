@@ -13,22 +13,29 @@ use tokio_util::sync::CancellationToken;
 
 use super::AcpService;
 use crate::core::agent::config::{AgentConfig, AgentsConfig};
+use crate::core::agent::placement::{
+    Acknowledged, AgentHost, ContainerFacts, Finding, HostFacts, Isolation, LocalDirs,
+};
 use crate::core::agent::protocol::{
     AgentCommand, AgentEvent, AgentRequest, PermissionKind, Place, PromptBlock, Reply, RequestId,
     SessionId, SessionUpdate, StartRequest, StopReason, TerminalSpec,
 };
 use crate::core::event::ServiceMessage;
 use crate::core::location::{EnvId, EnvPath};
-use crate::env::{EnvHandle, EnvResolver};
-use crate::testing::{FAKE_SESSION, FakeAgent, FakeReply, MemoryEnv, ScriptedProcess, TurnStep};
+use crate::env::EnvHandle;
+use crate::testing::{
+    FAKE_SESSION, FakeAgent, FakeReply, MemoryEnv, ScriptedProcess, TEST_AGENT_ENV,
+    TEST_CONTAINER_ID, TurnStep, agent_envs, safe_host_facts,
+};
 
-#[derive(Debug)]
-struct One(EnvHandle);
+/// The environment the tests' agents run in: a container.
+fn test_env() -> EnvId {
+    TEST_AGENT_ENV.parse().expect("an environment id")
+}
 
-impl EnvResolver for One {
-    fn resolve(&self, _: EnvId) -> Option<EnvHandle> {
-        Some(self.0.clone())
-    }
+/// [`test_env`], as an agent's host.
+fn test_host() -> AgentHost {
+    AgentHost::try_from(test_env()).expect("an agent host")
 }
 
 const S: SessionId = SessionId(1);
@@ -47,7 +54,15 @@ struct Harness {
 }
 
 fn harness() -> Harness {
-    let memory = MemoryEnv::new();
+    harness_with(safe_host_facts(&test_env()))
+}
+
+/// A harness whose environment reports `facts` to the host check, or fails it without any.
+fn harness_with(facts: Option<HostFacts>) -> Harness {
+    let memory = MemoryEnv::with_id(test_env());
+    if let Some(facts) = facts {
+        memory.set_host_facts(facts);
+    }
     memory.add_file(&path("/p/src/a.rs"), "one\ntwo\nthree\n");
     memory.add_file(&path("/p/.git/config"), "[core]\n");
     memory.add_file(&path("/home/u/.bashrc"), "secret\n");
@@ -56,8 +71,8 @@ fn harness() -> Harness {
     memory.serve_process("fake-agent", fake.handler());
     let (tx, events) = mpsc::channel(256);
     let cancel = CancellationToken::new();
-    let envs: Arc<dyn EnvResolver> = Arc::new(One(EnvHandle::new(Arc::new(memory.clone()))));
-    let (service, task) = AcpService::start(envs, tx, cancel.clone());
+    let envs = agent_envs([EnvHandle::new(Arc::new(memory.clone()))]);
+    let (service, task) = AcpService::start(envs, LocalDirs::default(), tx, cancel.clone());
     Harness {
         service,
         events,
@@ -84,9 +99,27 @@ impl Harness {
             session: S,
             start: Box::new(StartRequest {
                 config: Arc::new(config),
-                env: EnvId::Local,
+                env: test_host(),
                 root: path("/p"),
                 resume: resume.map(str::to_string),
+                acknowledged: None,
+            }),
+        });
+    }
+
+    /// Starts the agent with the user's "Start anyway" for `findings` of the container `id`.
+    fn start_acknowledged(&self, id: &str, findings: Vec<Finding>) {
+        self.send(AgentCommand::Start {
+            session: S,
+            start: Box::new(StartRequest {
+                config: Arc::new(config()),
+                env: test_host(),
+                root: path("/p"),
+                resume: None,
+                acknowledged: Some(Acknowledged {
+                    container_id: id.to_owned(),
+                    findings,
+                }),
             }),
         });
     }
@@ -1173,7 +1206,7 @@ async fn read_lines(
 #[tokio::test(start_paused = true)]
 async fn reads_decode_files_as_buffers_do() {
     // Review M8 M-3: a UTF-16 file was read as UTF-8, or not at all.
-    let memory = MemoryEnv::new();
+    let memory = MemoryEnv::with_id(test_env());
     let mut utf16 = vec![0xFF, 0xFE];
     utf16.extend("añ\nb\nc\n".encode_utf16().flat_map(u16::to_le_bytes));
     memory.add_file(&path("/p/w.txt"), utf16);
@@ -1197,7 +1230,7 @@ async fn reads_decode_files_as_buffers_do() {
 async fn reads_take_only_as_much_of_a_file_as_their_lines_need() {
     // Review M8 M-3: a read of a few lines held the whole file, however large.
     // Past the bytes the decoder holds to find the encoding, it stops at the lines' end.
-    let memory = MemoryEnv::new();
+    let memory = MemoryEnv::with_id(test_env());
     let text: String = (1..=10_000).map(|n| format!("line {n}\n")).collect();
     memory.add_file(&path("/p/big.txt"), text);
     memory.set_chunk_size(1024);
@@ -1214,4 +1247,190 @@ async fn reads_take_only_as_much_of_a_file_as_their_lines_need() {
         "{}",
         error.message
     );
+}
+
+// -------------------------------------------------------------------------------------------
+// The host check (plan agent-protection §5.4, §5.8).
+// -------------------------------------------------------------------------------------------
+
+/// The facts of the test container, changed by `change`.
+fn container_facts(change: impl FnOnce(&mut ContainerFacts)) -> HostFacts {
+    let Some(HostFacts::Container(mut facts)) = safe_host_facts(&test_env()) else {
+        panic!("the test environment is a container");
+    };
+    change(&mut facts);
+    HostFacts::Container(facts)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_container_the_cli_did_not_make_starts_no_process() {
+    let mut h = harness_with(Some(container_facts(|f| f.devcontainer = false)));
+    h.start_with(config(), None);
+    match h.next().await {
+        AgentEvent::StartFailed { error, details, .. } => {
+            assert_eq!(
+                error,
+                "container://test was not started by the Dev Containers CLI: agents run only \
+                 in a devcontainer or on an SSH host"
+            );
+            assert!(details.is_empty());
+        }
+        other => panic!("expected StartFailed, got {other:?}"),
+    }
+    assert!(h.memory.spawned().is_empty());
+    assert_eq!(h.memory.host_checks(), 1);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_check_that_cannot_run_starts_no_process() {
+    // No facts: the environment's check fails, and the start fails closed.
+    let mut h = harness_with(None);
+    h.start_with(config(), None);
+    match h.next().await {
+        AgentEvent::StartFailed { error, .. } => {
+            assert!(
+                error.starts_with("could not check how container://test is isolated: "),
+                "{error}"
+            );
+        }
+        other => panic!("expected StartFailed, got {other:?}"),
+    }
+    assert!(h.memory.spawned().is_empty());
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn refusing_findings_list_their_details_and_start_no_process() {
+    let mut h = harness_with(Some(container_facts(|f| {
+        f.mounts.push(crate::core::agent::placement::HostMount {
+            source: "/".into(),
+            resolved: true,
+            socket: false,
+            destination: path("/host"),
+            writable: true,
+        });
+    })));
+    h.start_with(config(), None);
+    match h.next().await {
+        AgentEvent::StartFailed { error, details, .. } => {
+            assert_eq!(
+                error,
+                "container://test gives the agent control of this machine (see the agent \
+                 transcript)"
+            );
+            assert_eq!(details.len(), 2, "{details:?}");
+        }
+        other => panic!("expected StartFailed, got {other:?}"),
+    }
+    assert!(h.memory.spawned().is_empty());
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_weakened_container_is_asked_about_and_starts_only_once_acknowledged() {
+    let privileged = container_facts(|f| {
+        f.isolation = Isolation {
+            privileged: true,
+            ..Isolation::default()
+        };
+    });
+    let mut h = harness_with(Some(privileged));
+    h.start_with(config(), None);
+    match h.next().await {
+        AgentEvent::HostQuestion {
+            host,
+            container_id,
+            findings,
+            ..
+        } => {
+            assert_eq!(host, test_host());
+            assert_eq!(container_id, TEST_CONTAINER_ID);
+            assert_eq!(findings, vec![Finding::Privileged]);
+        }
+        other => panic!("expected HostQuestion, got {other:?}"),
+    }
+    assert!(h.memory.spawned().is_empty());
+    // An acknowledgement for another container is no answer: guru asks again.
+    h.start_acknowledged(&"f".repeat(64), vec![Finding::Privileged]);
+    assert!(matches!(h.next().await, AgentEvent::HostQuestion { .. }));
+    assert!(h.memory.spawned().is_empty());
+    // "Start anyway" for this container: the agent is down, so the start is accepted.
+    h.start_acknowledged(TEST_CONTAINER_ID, vec![Finding::Privileged]);
+    match h.next().await {
+        AgentEvent::Started { .. } => {}
+        other => panic!("expected Started, got {other:?}"),
+    }
+    assert_eq!(h.memory.spawned().len(), 1);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_during_the_check_ends_it_and_starts_nothing() {
+    let mut h = harness();
+    // The check waits on the environment.
+    h.memory.set_latency(Duration::from_secs(30));
+    h.start_with(config(), None);
+    h.send(AgentCommand::Stop { session: S });
+    match h.next().await {
+        AgentEvent::Exited { status, .. } => assert_eq!(status, "stopped"),
+        other => panic!("expected Exited, got {other:?}"),
+    }
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(h.memory.spawned().is_empty());
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_slow_check_does_not_hold_up_another_session() {
+    // Two sessions in two environments: the first's check waits, the second's agent starts.
+    let slow = MemoryEnv::with_id(test_env());
+    slow.set_host_facts(safe_host_facts(&test_env()).expect("facts"));
+    slow.set_latency(Duration::from_secs(3600));
+    let other_id: EnvId = "ssh://other".parse().expect("an id");
+    let quick = MemoryEnv::with_id(other_id.clone());
+    quick.set_host_facts(safe_host_facts(&other_id).expect("facts"));
+    let fake = FakeAgent::new();
+    quick.serve_process("fake-agent", fake.handler());
+    quick.add_file(&path("/p/a"), "a\n");
+    let (tx, mut events) = mpsc::channel(256);
+    let cancel = CancellationToken::new();
+    let envs = agent_envs([
+        EnvHandle::new(Arc::new(slow.clone())),
+        EnvHandle::new(Arc::new(quick.clone())),
+    ]);
+    let (service, task) = AcpService::start(envs, LocalDirs::default(), tx, cancel.clone());
+    let start = |session, env: &EnvId| AgentCommand::Start {
+        session,
+        start: Box::new(StartRequest {
+            config: Arc::new(config()),
+            env: AgentHost::try_from(env.clone()).expect("a host"),
+            root: path("/p"),
+            resume: None,
+            acknowledged: None,
+        }),
+    };
+    service.send(start(S, &test_env())).expect("queued");
+    service
+        .send(start(SessionId(2), &other_id))
+        .expect("queued");
+    let started = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match events.recv().await {
+                Some(ServiceMessage::Agent(event)) => {
+                    if let AgentEvent::Started { session, .. } = *event {
+                        return session;
+                    }
+                }
+                Some(_) => {}
+                None => panic!("the service stopped"),
+            }
+        }
+    })
+    .await
+    .expect("the second session starts while the first is checked");
+    assert_eq!(started, SessionId(2));
+    assert!(slow.spawned().is_empty());
+    cancel.cancel();
+    let _ = task.await;
 }

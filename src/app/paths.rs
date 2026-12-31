@@ -8,6 +8,8 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::core::agent::placement::LocalDirs;
+
 /// Reads environment variables.
 pub trait EnvLookup: Send + Sync {
     /// Returns the value of `name`, if set.
@@ -153,6 +155,101 @@ pub fn resolve(env: &dyn EnvLookup) -> Result<Dirs, PathsError> {
         cache: base("XDG_CACHE_HOME", ".cache").join("guru"),
         runtime: absolute_var(env, "XDG_RUNTIME_DIR").map(|d| d.join("guru")),
     })
+}
+
+/// This machine's directories and sockets that an agent's host must not reach (plan
+/// agent-protection §5.4, §5.7), as written: the home directory, guru's directories, the
+/// private directory `run` of the askpass and SSH control sockets and the control directory
+/// `control` in it (when remote environments can be used), `$SSH_AUTH_SOCK`, and the sockets
+/// that start processes here or reach a container engine. `euid` is the user guru runs as.
+///
+/// [`resolve_local_dirs`] resolves them before they are compared with a host's paths.
+///
+/// # Examples
+///
+/// ```
+/// use std::ffi::OsString;
+/// use std::path::Path;
+/// use guru::app::paths::{local_dirs, resolve};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let env = |name: &str| (name == "HOME").then(|| OsString::from("/home/alice"));
+/// let local = local_dirs(&resolve(&env)?, &env, None, None, 1000);
+/// assert_eq!(local.home.as_deref(), Some(Path::new("/home/alice")));
+/// assert!(local.host_control.contains(&Path::new("/run/user/1000/bus").to_path_buf()));
+/// # Ok(())
+/// # }
+/// ```
+#[must_use]
+pub fn local_dirs(
+    dirs: &Dirs,
+    env: &dyn EnvLookup,
+    run: Option<&Path>,
+    control: Option<&Path>,
+    euid: u32,
+) -> LocalDirs {
+    // Rootless engines and the user's bus listen under `/run/user/{euid}` even when
+    // `XDG_RUNTIME_DIR` is not set.
+    let user_run = PathBuf::from(format!("/run/user/{euid}"));
+    let runtime_dir = absolute_var(env, "XDG_RUNTIME_DIR");
+    let mut host_control: Vec<PathBuf> = [
+        "/run/podman/podman.sock",
+        "/var/run/docker.sock",
+        "/run/docker.sock",
+        "/run/containerd/containerd.sock",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect();
+    for base in std::iter::once(&user_run).chain(runtime_dir.as_ref()) {
+        for name in ["podman/podman.sock", "docker.sock", "bus", "systemd"] {
+            host_control.push(base.join(name));
+        }
+    }
+    for var in ["DOCKER_HOST", "CONTAINER_HOST"] {
+        let socket = env
+            .var_os(var)
+            .and_then(|value| value.into_string().ok())
+            .and_then(|value| value.strip_prefix("unix://").map(PathBuf::from))
+            .filter(|path| path.is_absolute());
+        host_control.extend(socket);
+    }
+    host_control.sort();
+    host_control.dedup();
+    LocalDirs {
+        home: absolute_var(env, "HOME"),
+        config: Some(dirs.config.clone()),
+        state: Some(dirs.state.clone()),
+        runtime: dirs.runtime.clone(),
+        cache: Some(dirs.cache.clone()),
+        run: run.map(Path::to_path_buf),
+        control: control.map(Path::to_path_buf),
+        ssh_auth_sock: absolute_var(env, "SSH_AUTH_SOCK"),
+        host_control,
+    }
+}
+
+/// Resolves every path of `local` on this machine as far as it exists (plan agent-protection
+/// §5.7), so that it compares with the canonical paths of a container's mounts, also where
+/// `/home` or `/var/run` is a symbolic link. It blocks: run it with `spawn_blocking`.
+#[must_use]
+pub fn resolve_local_dirs(local: LocalDirs) -> LocalDirs {
+    let resolve = |path: Option<PathBuf>| path.map(|p| crate::env::resolve_near(&p).0);
+    LocalDirs {
+        home: resolve(local.home),
+        config: resolve(local.config),
+        state: resolve(local.state),
+        runtime: resolve(local.runtime),
+        cache: resolve(local.cache),
+        run: resolve(local.run),
+        control: resolve(local.control),
+        ssh_auth_sock: resolve(local.ssh_auth_sock),
+        host_control: local
+            .host_control
+            .iter()
+            .map(|p| crate::env::resolve_near(p).0)
+            .collect(),
+    }
 }
 
 /// Why guru refuses to use a path for its private files.
@@ -311,6 +408,83 @@ mod tests {
         assert_eq!(dirs.cache, PathBuf::from("/h/.cache/guru"));
         assert_eq!(dirs.runtime, Some(PathBuf::from("/run/user/1000/guru")));
         assert_eq!(dirs.config_file(), PathBuf::from("/cfg/guru/config.toml"));
+        Ok(())
+    }
+
+    #[test]
+    fn local_dirs_list_guru_s_directories_and_the_host_control_sockets() -> Result<(), PathsError> {
+        let env = |name: &str| match name {
+            "HOME" => Some(OsString::from("/home/a")),
+            "XDG_RUNTIME_DIR" => Some(OsString::from("/run/user/1000")),
+            "SSH_AUTH_SOCK" => Some(OsString::from("/tmp/ssh-x/agent.1")),
+            "DOCKER_HOST" => Some(OsString::from("unix:///home/a/docker.sock")),
+            "CONTAINER_HOST" => Some(OsString::from("ssh://host/run/podman.sock")),
+            _ => None,
+        };
+        let run = Path::new("/run/user/1000/guru");
+        let control = run.join("ssh");
+        let local = local_dirs(&resolve(&env)?, &env, Some(run), Some(&control), 1000);
+        assert_eq!(
+            local.config.as_deref(),
+            Some(Path::new("/home/a/.config/guru"))
+        );
+        assert_eq!(local.run.as_deref(), Some(run));
+        assert_eq!(local.control.as_deref(), Some(control.as_path()));
+        assert_eq!(
+            local.ssh_auth_sock.as_deref(),
+            Some(Path::new("/tmp/ssh-x/agent.1"))
+        );
+        let has = |p: &str| local.host_control.iter().any(|s| s == Path::new(p));
+        for socket in [
+            "/run/user/1000/podman/podman.sock",
+            "/run/podman/podman.sock",
+            "/run/user/1000/docker.sock",
+            "/var/run/docker.sock",
+            "/run/docker.sock",
+            "/run/containerd/containerd.sock",
+            "/run/user/1000/bus",
+            "/run/user/1000/systemd",
+            "/home/a/docker.sock",
+        ] {
+            assert!(has(socket), "{socket}");
+        }
+        assert!(!has("/run/podman.sock"), "only Unix sockets count");
+        Ok(())
+    }
+
+    #[test]
+    fn local_dirs_name_the_user_s_run_directory_without_xdg_runtime_dir() -> Result<(), PathsError>
+    {
+        let env = |name: &str| (name == "HOME").then(|| OsString::from("/home/a"));
+        let local = local_dirs(&resolve(&env)?, &env, None, None, 4242);
+        assert_eq!(local.runtime, None);
+        assert_eq!(local.run, None);
+        assert_eq!(local.ssh_auth_sock, None);
+        for socket in [
+            "/run/user/4242/podman/podman.sock",
+            "/run/user/4242/bus",
+            "/run/user/4242/systemd",
+        ] {
+            assert!(local.host_control.iter().any(|s| s == Path::new(socket)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolved_local_dirs_follow_links_and_keep_missing_parts() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        std::fs::create_dir(root.join("real"))?;
+        std::os::unix::fs::symlink(root.join("real"), root.join("home"))?;
+        let local = resolve_local_dirs(LocalDirs {
+            home: Some(root.join("home")),
+            cache: Some(root.join("home/.cache/guru")),
+            host_control: vec![root.join("home/docker.sock")],
+            ..LocalDirs::default()
+        });
+        assert_eq!(local.home, Some(root.join("real")));
+        assert_eq!(local.cache, Some(root.join("real/.cache/guru")));
+        assert_eq!(local.host_control, vec![root.join("real/docker.sock")]);
         Ok(())
     }
 

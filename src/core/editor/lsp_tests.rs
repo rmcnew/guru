@@ -26,8 +26,13 @@ fn path(p: &str) -> EnvPath {
 }
 
 fn key() -> ServerKey {
+    key_in(EnvId::Local)
+}
+
+/// The server of `/test` in `env`.
+fn key_in(env: EnvId) -> ServerKey {
     ServerKey {
-        env: EnvId::Local,
+        env,
         name: "rust-analyzer".into(),
         root: path("/test"),
     }
@@ -161,11 +166,16 @@ fn roots(buffer: BufferId) -> LspEvent {
 }
 
 fn started(capabilities: Value) -> LspEvent {
+    started_in(EnvId::Local, capabilities)
+}
+
+/// The server of `/test` in `env` started.
+fn started_in(env: EnvId, capabilities: Value) -> LspEvent {
     let capabilities: lsp_types::ServerCapabilities =
         serde_json::from_value(capabilities).expect("valid capabilities");
     let encoding = PositionEncoding::from_kind(capabilities.position_encoding.as_ref());
     LspEvent::Started(Box::new(StartedServer {
-        key: key(),
+        key: key_in(env),
         capabilities: Box::new(capabilities),
         encoding,
         info: None,
@@ -263,10 +273,15 @@ fn requests(effects: &[Effect]) -> Vec<(u64, ClientRequest)> {
 }
 
 fn respond(editor: &mut Editor, id: u64, response: ClientResponse) -> Vec<Effect> {
+    respond_in(editor, EnvId::Local, id, response)
+}
+
+/// [`respond`], from the server of `/test` in `env`.
+fn respond_in(editor: &mut Editor, env: EnvId, id: u64, response: ClientResponse) -> Vec<Effect> {
     send(
         editor,
         LspEvent::Response {
-            key: key(),
+            key: key_in(env),
             id,
             result: Ok(response),
         },
@@ -1669,6 +1684,11 @@ fn formatting_for_an_older_revision_is_dropped() {
 
 /// An editor whose `a.rs` holds `text` at a running server, with Rust formatted on save.
 fn formatting_on_save(text: &str) -> Editor {
+    formatting_on_save_in(text, EnvId::Local)
+}
+
+/// [`formatting_on_save`], with `/test/a.rs` and its project in `env`.
+fn formatting_on_save_in(text: &str, env: EnvId) -> Editor {
     let clock = Arc::new(ManualClock::default());
     let mut config = files_config();
     config.lsp = crate::core::lsp::config::LspConfig::new(
@@ -1680,12 +1700,19 @@ fn formatting_on_save(text: &str) -> Editor {
         }],
     );
     let mut editor = Editor::new(config, clock);
-    let effects = editor.open(vec![Location::local(path("/test/a.rs"))]);
+    let effects = editor.open(vec![Location::new(env.clone(), path("/test/a.rs"))]);
     let _ = read(&mut editor, effects, text);
-    let _ = state_loaded(&mut editor, trusted(), None);
+    let trust = trusted()
+        .into_iter()
+        .map(|t| SavedTrust {
+            env: env.to_string(),
+            ..t
+        })
+        .collect();
+    let _ = state_loaded(&mut editor, trust, None);
     let buffer = editor.window.buffer();
     let _ = send(&mut editor, roots(buffer));
-    let _ = send(&mut editor, started(incremental("utf-8")));
+    let _ = send(&mut editor, started_in(env, incremental("utf-8")));
     editor
 }
 
@@ -1760,8 +1787,11 @@ fn a_save_before_an_agent_prompt_is_formatted_and_an_agent_s_write_is_not() {
         editor.handle(Event::Service(ServiceMessage::Agent(Box::new(event))))
     };
     let session = SessionId(1);
-    let mut editor = formatting_on_save("a  =  1\n");
+    // Agents run only in a container or on an SSH host.
+    let env: EnvId = "container://test".parse().expect("an id");
+    let mut editor = formatting_on_save_in("a  =  1\n", env.clone());
     let _ = keys(&mut editor, "A;<Esc>");
+    let _ = keys(&mut editor, ":cd container://test/test<CR>");
     let _ = keys(&mut editor, ":Agent new<CR>");
     let _ = agent(
         &mut editor,
@@ -1777,8 +1807,9 @@ fn a_save_before_an_agent_prompt_is_formatted_and_an_agent_s_write_is_not() {
     let effects = keys(&mut editor, "s");
     assert!(writes(&effects).is_empty(), "waits for the formatting");
     let id = formatting(&effects)[0];
-    let effects = respond(
+    let effects = respond_in(
         &mut editor,
+        env,
         id,
         ClientResponse::TextEdits(vec![text_edit(0, 0, 8, "a = 1;")]),
     );

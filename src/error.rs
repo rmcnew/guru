@@ -105,6 +105,12 @@ pub enum Error {
     /// A `devcontainer.json` could not be read.
     #[error(transparent)]
     Devcontainer(#[from] crate::core::devcontainer::DevcontainerParseError),
+    /// An agent may not run in an environment.
+    #[error(transparent)]
+    Placement(#[from] crate::core::agent::placement::PlacementError),
+    /// An SSH host's probe gave output that cannot be read.
+    #[error(transparent)]
+    Probe(#[from] crate::core::agent::placement::ProbeError),
 }
 
 #[cfg(test)]

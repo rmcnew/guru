@@ -2,23 +2,29 @@
 //! SSH host, and a container, each a `MemoryEnv` that the registry hands out, the remote ones
 //! slowed down as over a network. The editor core runs with the real file and picker services;
 //! the remote service's part (connecting) is played by the harness, which answers
-//! `RemoteCommand::Connect` with what the environment's `connect` reports.
+//! `RemoteCommand::Connect` with what the environment's `connect` reports. The ACP service runs
+//! too, with the fake agent served in every place: agents run on the SSH host and in the
+//! container, never on the local machine (plan agent-protection).
 
 use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
 
+use guru::acp::AcpService;
 use guru::app::registry::EnvRegistry;
+use guru::core::agent::config::{AgentOverride, AgentsConfig};
+use guru::core::agent::placement::LocalDirs;
+use guru::core::buffer::BufferKind;
 use guru::core::clock::ManualClock;
 use guru::core::editor::{Arrangement, Editor, EditorConfig, Startup, StartupFile};
 use guru::core::event::{Effect, Event, ServiceMessage, TerminalEvent};
 use guru::core::keymap::{NotationContext, parse_keys};
 use guru::core::location::{EnvId, EnvPath, Location, RemoteName};
 use guru::core::remote::{EnvInfo, EnvState, RemoteCommand, RemoteEvent};
-use guru::env::{EnvHandle, EnvResolver, Environment};
+use guru::env::{AgentEnvs, EnvHandle, EnvResolver, Environment};
 use guru::files::{FileRequest, ServiceConfig, check_file, run_service};
 use guru::picker::{PickerOptions, PickerRequest};
-use guru::testing::{MemoryEnv, ScriptedProcess};
+use guru::testing::{FakeAgent, MemoryEnv, ScriptedProcess};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -81,16 +87,29 @@ struct Harness {
     picker_results: mpsc::Receiver<ServiceMessage>,
     /// How many times the core asked to connect.
     connects: usize,
+    agents: AcpService,
+    agent_results: mpsc::Receiver<ServiceMessage>,
+    /// The fake agent served in each place, in the order of [`PLACES`].
+    fakes: Vec<FakeAgent>,
 }
 
 impl Harness {
     /// The three places, each with a project holding `notes.txt` and `src/main.rs`.
     async fn start() -> TestResult<Self> {
         let mut mems = Vec::new();
+        let mut fakes = Vec::new();
         for place in PLACES {
             let mem = MemoryEnv::with_id(place.id()?);
+            let fake = FakeAgent::new();
+            mem.serve_process("fake-agent", fake.handler());
+            fakes.push(fake);
             mem.add_file(&EnvPath::new(place.file("notes.txt"))?, "notes\n");
             mem.add_file(&EnvPath::new(place.file("src/main.rs"))?, "fn main() {}\n");
+            // The host check finds a devcontainer, or an SSH host, that shares nothing with this
+            // machine; the local machine is refused whatever it reports.
+            if let Some(facts) = guru::testing::safe_host_facts(&place.id()?) {
+                mem.set_host_facts(facts);
+            }
             match place {
                 Place::Local => {}
                 Place::Ssh => {
@@ -98,6 +117,7 @@ impl Harness {
                     mem.set_info(EnvInfo {
                         home: Some(EnvPath::new("/home/alice")?),
                         workdir: Some(EnvPath::new("/home/alice")?),
+                        ..EnvInfo::default()
                     });
                     mem.set_latency(LATENCY);
                 }
@@ -105,6 +125,7 @@ impl Harness {
                     mem.set_info(EnvInfo {
                         home: Some(EnvPath::new("/root")?),
                         workdir: Some(EnvPath::new("/workspaces/app")?),
+                        ..EnvInfo::default()
                     });
                     // Files outside a container's bind mounts have no modification times.
                     mem.set_timeless(true);
@@ -143,8 +164,21 @@ impl Harness {
                 threads: 1,
             },
         )?;
+        let (agent_tx, agent_results) = mpsc::channel(64);
+        let (agents, _task) = AcpService::start(
+            AgentEnvs::new(Arc::clone(&registry) as Arc<dyn EnvResolver>),
+            LocalDirs::default(),
+            agent_tx,
+            cancel.child_token(),
+        );
         let config = EditorConfig {
             cwd: Some(EnvPath::new("/")?),
+            agents: AgentsConfig::new(&[AgentOverride {
+                name: "fake".into(),
+                command: Some("fake-agent".into()),
+                args: Some(vec!["acp".into()]),
+                ..AgentOverride::default()
+            }]),
             ..EditorConfig::default()
         };
         Ok(Self {
@@ -157,6 +191,9 @@ impl Harness {
             picker,
             picker_results,
             connects: 0,
+            agents,
+            agent_results,
+            fakes,
         })
     }
 
@@ -217,6 +254,12 @@ impl Harness {
                     }
                     Effect::PickerPreview(request) => {
                         self.picker.try_send(PickerRequest::Preview(request))?;
+                        continue;
+                    }
+                    Effect::Agent(command) => {
+                        self.agents
+                            .send(*command)
+                            .map_err(|_| "the ACP service did not take the command")?;
                         continue;
                     }
                     Effect::CheckFile {
@@ -301,6 +344,26 @@ impl Harness {
             self.settle(effects).await?;
         }
         Ok(())
+    }
+
+    /// Gives the editor what the ACP service sends until `done` holds.
+    async fn agents_until(&mut self, done: impl Fn(&Editor) -> bool) -> TestResult {
+        while !done(&self.editor) {
+            let message = tokio::time::timeout(ANSWER_TIMEOUT, self.agent_results.recv())
+                .await?
+                .ok_or("the ACP service stopped")?;
+            let effects = self.editor.handle(Event::Service(message));
+            self.settle(effects).await?;
+        }
+        Ok(())
+    }
+
+    /// The agent pane's header: the agent, its session, and its state.
+    fn agent_header(&self) -> Option<String> {
+        self.editor
+            .buffers()
+            .find(|b| b.kind() == BufferKind::AgentTranscript)
+            .map(|b| b.display_name())
     }
 
     fn text(&self) -> String {
@@ -517,4 +580,43 @@ async fn command_line_names_in_remote_homes_keep_their_places() -> TestResult {
     );
     assert_eq!(h.text(), "notes");
     Ok(())
+}
+
+#[tokio::test]
+async fn agents_run_on_hosts_and_in_containers_and_never_locally() -> TestResult {
+    in_every_place(async |h, place| {
+        h.ex(&format!("cd {}", place.name(place.root())?)).await?;
+        h.ex("Agent new fake").await?;
+        match place {
+            Place::Local => {
+                // The message is wider than the screen, so it is shown in the output view.
+                let refusal = "agents run only in a devcontainer or on an SSH host";
+                let shown = h.message().contains(refusal)
+                    || h.editor
+                        .output()
+                        .is_some_and(|o| o.lines().any(|l| l.contains(refusal)));
+                assert!(shown, "{}", h.message());
+                assert_eq!(h.agent_header(), None);
+            }
+            Place::Ssh | Place::Container => {
+                h.agents_until(|e| e.buffers().any(|b| b.display_name() == "fake #1: ready"))
+                    .await?;
+                assert_eq!(h.fakes[place as usize].starts(), 1);
+                let started = h.mem(place).spawned();
+                assert!(
+                    started.iter().any(|c| c.program() == "fake-agent"),
+                    "{started:?}"
+                );
+            }
+        }
+        // Nothing ran anywhere else, least of all on the local machine.
+        for other in PLACES {
+            if other as usize != place as usize {
+                assert_eq!(h.fakes[other as usize].starts(), 0, "{other:?}");
+                assert!(h.mem(other).spawned().is_empty(), "{other:?}");
+            }
+        }
+        Ok(())
+    })
+    .await
 }

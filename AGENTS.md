@@ -121,7 +121,9 @@ hunks, blame, and conflicts) in trusted projects; and remote environments: SSH h
 the system `ssh` (with an askpass helper for interactive authentication) and containers through
 the Podman or Docker CLI, with `ssh://` and `container://` names, `:Remote`, and `:Container`;
 and an AI agent pane, an Agent Client Protocol client whose agents run in the project's
-environment, with permissions, confined paths, commands, and reviewable, rejectable edits
+environment, which must be a container or an SSH host and never the local machine
+([`plans/agent-protection_2026-12-31.md`](plans/agent-protection_2026-12-31.md)), with
+permissions, confined paths, commands, and reviewable, rejectable edits
 (`:Agent`); and persistent undo (undo files checked against the file's hash) and the
 registers, marks, jump and change lists, and last positions kept in the state file, with a
 security review of the whole design
@@ -181,6 +183,8 @@ The layout follows `rust-instructions.md` and design §24.1:
   commands they run), and `app/`. SSH hosts and
   containers are environments in `env/` (`env/ssh.rs`, `env/container.rs`, with the shared
   POSIX wrapper in `env/posix.rs` and the bind-mount host paths in `env/hostpath.rs`); the
+  environments agents may run in are resolved by `env/agent.rs` (`AgentEnvs`, which refuses
+  the local one), and the private files of the SSH host check are made by `env/probe.rs`; the
   registry that makes them on demand, the remote service, and the askpass helper's server
   are in `app/` (`app/registry.rs`, `app/remote.rs`, `app/askpass.rs`), and the pure side
   (connection states and messages) is `core/remote.rs`. The pure side of devcontainer
@@ -189,8 +193,8 @@ The layout follows `rust-instructions.md` and design §24.1:
   (positions, document synchronization, diagnostics, server configuration, and the messages
   between core and service) is `core/lsp/`, and project trust is `core/trust.rs`; likewise the
   pure side of Git (the parsers of `git`'s output and the messages) is `core/git/`, and the
-  pure side of the agent pane (agent configuration, the messages, and the transcript) is
-  `core/agent/`, with the pane itself in `core/editor/agent.rs` and `agent_edit.rs`. The
+  pure side of the agent pane (agent configuration, the messages, the transcript, and where
+  agents may run, `core/agent/placement.rs`) is `core/agent/`, with the pane itself in `core/editor/agent.rs` and `agent_edit.rs`. The
   persistence service (`persist/`) writes the state file, recovery data, and undo files
   (`persist/undo.rs`); the core's side is the state's data (`core/state.rs`), what is restored
   and kept (`core/editor/persisted.rs`), and when undo files are asked for and written
@@ -559,9 +563,13 @@ contract-guarded public interface. Create them as they are needed, not in advanc
   `std::env`, `std::time::Instant`, `std::time::SystemTime`, `crate::ui`, `crate::app`, or a
   service module; if `src/ui/` uses a service module or `crate::app`; or if a service module
   (`env`, `files`, `config`, `clipboard`, `persist`, `picker`, `lsp`, `git`, `acp`, `testing`)
-  uses `crate::ui`, `crate::app`, `ratatui`, or `crossterm`. The core reads time only through
-  `core::clock::Clock`. Plain data that both layers need, such as `EnvId`, `EnvPath`, and
-  `Location`, lives in the core (`core::location`).
+  uses `crate::ui`, `crate::app`, `ratatui`, or `crossterm`. It also fails if code under
+  `src/acp/`, its tests included, names `LocalEnv`, `EnvRegistry`, or `EnvResolver`, ends a
+  path in `EnvId::Local` or `EnvId::default`, or glob-imports `crate::env` or `EnvId`'s
+  variants: agents never run in the local environment, and the ACP service reaches
+  environments only through `env::AgentEnvs`, which checks that again at run time. The core
+  reads time only through `core::clock::Clock`. Plain data that both layers need, such as
+  `EnvId`, `EnvPath`, and `Location`, lives in the core (`core::location`).
 
 ### 8.3 Core technology stack
 
@@ -868,7 +876,11 @@ AI providers. Treat every boundary as hostile.
   `--all-features` builds them as library code, they follow the production rules (no `unwrap`
   or `expect`) and use only the library's own dependencies; helpers that need a
   dev-dependency go in `tests/support/`. Integration tests that use them declare
-  `required-features = ["test-util"]` in `Cargo.toml`.
+  `required-features = ["test-util"]` in `Cargo.toml`. Agents never run locally, so tests of
+  agents run them in `container://test` (`testing::TEST_AGENT_ENV`): the service's tests in a
+  `MemoryEnv::with_id` that `testing::agent_envs` resolves, with the host facts of a safe
+  devcontainer (`MemoryEnv::set_host_facts` with `testing::safe_host_facts`, whose container
+  id is `testing::TEST_CONTAINER_ID`), the core's after `:cd container://test/test`.
 - **Editing cases.** [`tests/editing.rs`](tests/editing.rs) runs the table-driven cases in
   [`tests/editing/`](tests/editing/) in guru's core and, where `vim` is installed, in Vim,
   which must agree unless `tests/editing/vim_deviations.toml` lists the case. Cases that Vim
@@ -894,7 +906,8 @@ AI providers. Treat every boundary as hostile.
 - **Environment conformance.** Every `Environment` implementation passes the shared suite in
   `src/testing/conformance.rs`, run by [`tests/env_conformance.rs`](tests/env_conformance.rs)
   for the local and memory environments, and by [`tests/remote.rs`](tests/remote.rs) for SSH
-  and containers.
+  and containers; among its checks, the host facts an environment reports for agents are of
+  its own kind, or the check fails as a host check (`conformance::check_host_facts`).
   For writes, `MemoryEnv::fail_write_at` injects a failure at each step of a safe write; the
   original file must survive with no temporary file left.
 - **Remote environments.** [`tests/remote.rs`](tests/remote.rs) starts an `sshd` of its own
@@ -905,10 +918,15 @@ AI providers. Treat every boundary as hostile.
   processes killed when dropped. Its container tests run Alpine and a shell-less image
   (`registry.k8s.io/pause`) with Podman, check that links in a bind mount never reach host
   files, that mounts are verified (a single-file mount, a container user other than guru's),
-  and run `:Container up` with the Dev Containers CLI. All are ignored by default (plan A8).
+  and run `:Container up` with the Dev Containers CLI. The host check runs against both: this
+  machine reached over SSH is refused, and Podman devcontainers are refused or asked about by
+  what they mount and how they are started, with `--network none --ipc private`, because the
+  devcontainer's `containers.conf` shares the host's network and IPC namespaces with every
+  container. All are ignored by default (plan A8).
   In the default suite, `env::container`'s unit tests use a fake engine, a shell script whose
-  `exec` runs commands on this machine and whose `inspect` prints a JSON file, and `env::ssh`'s
-  a fake `ssh` script. [`tests/remote_matrix.rs`](tests/remote_matrix.rs), in the default
+  `exec` runs commands on this machine, whose `inspect` prints a JSON file (with an `Id` of 64
+  hex digits) and fails for an id listed in its `gone` file, and whose `volume inspect` prints
+  another; `env::ssh`'s use a fake `ssh` script. [`tests/remote_matrix.rs`](tests/remote_matrix.rs), in the default
   suite, runs the same scenarios on the local machine, an SSH host, and a container, each a
   `MemoryEnv` that the registry hands out, the remote ones slowed with
   `MemoryEnv::set_latency`, with the harness answering the core's `Connect`. In the core, a
@@ -929,8 +947,12 @@ AI providers. Treat every boundary as hostile.
   without the program. The agent pane's tests run a fake ACP agent written in POSIX `sh`, set as
   `[agents.fake]` in the test's configuration, which reads guru's messages one line at a time
   and finds their ids with `sed` (JSON keys keep the order they were written in, so `"jsonrpc"`
-  comes first). Crash-recovery tests kill guru (SIGKILL, SIGTERM, SIGHUP), restart it on the
-  same home, and recover; they wait for the recovery data by replaying it with
+  comes first). It runs in a fake container: `[container] engine` names a script whose
+  `inspect` prints a running devcontainer and whose `exec` runs the command on this machine, so
+  `container://fake/{path}` is `{path}` here; the test opens the file there and moves the tab
+  page with `:tcd`, because opening a remote file does not change the working directory.
+  Crash-recovery tests kill guru (SIGKILL, SIGTERM, SIGHUP), restart it on the same home, and
+  recover; they wait for the recovery data by replaying it with
   `guru::persist::format`. Esc goes to the terminal alone, because Esc followed by a key in the
   same read is decoded as Alt and that key.
 - **No process-global state in tests.** Code reads environment variables through an injected

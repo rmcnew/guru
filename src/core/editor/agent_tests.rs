@@ -7,6 +7,7 @@ use std::sync::Arc;
 use super::Editor;
 use super::tests::{classify, files_config, keys, message_text};
 use crate::core::agent::config::{AgentOverride, AgentsConfig, ReviewPolicy};
+use crate::core::agent::placement::{Acknowledged, AgentHost, Finding, Namespace};
 use crate::core::agent::protocol::{
     AgentCommand, AgentEvent, AgentInfo, AuthMethod, PermissionKind, PermissionOption, Place,
     PromptBlock, Reply, RequestId, SessionId, SessionUpdate, StopReason, ToolCallPatch, ToolKind,
@@ -26,6 +27,28 @@ const S: SessionId = SessionId(1);
 
 fn path(p: &str) -> EnvPath {
     EnvPath::new(p).expect("absolute")
+}
+
+/// The container the tests' agents run in (agents never run locally).
+fn test_env() -> EnvId {
+    "container://test".parse().expect("an environment id")
+}
+
+/// [`test_env`], as an agent's host.
+fn test_host() -> AgentHost {
+    AgentHost::try_from(test_env()).expect("an agent host")
+}
+
+/// A file in [`test_env`].
+fn located(p: &str) -> Location {
+    Location::new(test_env(), path(p))
+}
+
+/// An editor whose working directory is `/test` in [`test_env`].
+fn editor_with(overrides: AgentOverride) -> Editor {
+    let mut editor = Editor::new(config(overrides), Arc::new(ManualClock::default()));
+    keys(&mut editor, ":cd container://test/test<CR>");
+    editor
 }
 
 fn config(overrides: AgentOverride) -> EditorConfig {
@@ -156,8 +179,8 @@ fn ready_with(overrides: AgentOverride) -> Editor {
 
 /// [`ready_with`], with `/test/a.rs` read as `a`.
 fn ready_on(overrides: AgentOverride, a: &LoadedFile) -> Editor {
-    let mut editor = Editor::new(config(overrides), Arc::new(ManualClock::default()));
-    let effects = editor.open(vec![Location::local(path("/test/a.rs"))]);
+    let mut editor = editor_with(overrides);
+    let effects = editor.open(vec![located("/test/a.rs")]);
     answer_loads_with(&mut editor, effects, a);
     let effects = keys(&mut editor, ":Agent new<CR>");
     let start = agent_commands(&effects);
@@ -192,7 +215,7 @@ fn transcript(editor: &Editor) -> String {
 }
 
 fn buffer_text(editor: &Editor, file: &str) -> String {
-    let location = Location::local(path(file));
+    let location = located(file);
     editor
         .buffers()
         .find(|b| b.location() == Some(&location))
@@ -256,16 +279,13 @@ fn end_turn(editor: &mut Editor, turn: u64) -> Vec<Effect> {
 
 #[test]
 fn agent_new_starts_the_default_agent_in_the_working_directory() {
-    let mut editor = Editor::new(
-        config(AgentOverride::default()),
-        Arc::new(ManualClock::default()),
-    );
+    let mut editor = editor_with(AgentOverride::default());
     let effects = keys(&mut editor, ":Agent new<CR>");
     match agent_commands(&effects).as_slice() {
         [AgentCommand::Start { session, start }] => {
             assert_eq!(*session, S);
             assert_eq!(start.config.name, "claude");
-            assert_eq!(start.env, EnvId::Local);
+            assert_eq!(start.env, test_host());
             assert_eq!(start.root, path("/test"));
             assert_eq!(start.resume, None);
         }
@@ -281,12 +301,75 @@ fn agent_new_starts_the_default_agent_in_the_working_directory() {
     assert!(transcript(&editor).contains("starting claude"));
 }
 
-#[test]
-fn an_unknown_agent_is_an_error() {
-    let mut editor = Editor::new(
+/// An editor whose working directory is the local `/test`.
+fn local_editor() -> Editor {
+    Editor::new(
         config(AgentOverride::default()),
         Arc::new(ManualClock::default()),
+    )
+}
+
+#[test]
+fn agent_new_in_a_local_directory_is_refused_and_starts_nothing() {
+    // Plan agent-protection E1: agents never run in the local environment.
+    let mut editor = local_editor();
+    let windows = editor.window_ids().len();
+    let buffers = editor.buffers().count();
+    for command in [
+        ":Agent new<CR>",
+        ":Agent toggle<CR>",
+        ":Agent new claude<CR>",
+    ] {
+        let effects = keys(&mut editor, command);
+        assert!(agent_commands(&effects).is_empty(), "{command}");
+        assert_eq!(
+            message_text(&editor),
+            "guru: agents run only in a devcontainer or on an SSH host: open the project with \
+             :Container up or :Remote ssh",
+            "{command}"
+        );
+        assert_eq!(editor.window_ids().len(), windows, "{command}");
+        assert_eq!(editor.buffers().count(), buffers, "{command}");
+        assert!(editor.agents.sessions.is_empty(), "{command}");
+    }
+    // Nothing was numbered: the first session that starts is session 1.
+    keys(&mut editor, ":cd container://test/test<CR>");
+    let effects = keys(&mut editor, ":Agent new<CR>");
+    assert!(
+        matches!(
+            agent_commands(&effects).as_slice(),
+            [AgentCommand::Start { session: S, .. }]
+        ),
+        "{effects:?}"
     );
+}
+
+#[test]
+fn agent_new_in_a_local_directory_says_how_to_move_to_the_remote_file() {
+    // The working directory decides where agents run (design D24), not the current buffer.
+    let mut editor = local_editor();
+    let effects = editor.open(vec![located("/test/src/a.rs")]);
+    answer_loads(&mut editor, effects);
+    let effects = keys(&mut editor, ":Agent new<CR>");
+    assert!(agent_commands(&effects).is_empty());
+    assert_eq!(
+        message_text(&editor),
+        "guru: the working directory is local (/test); :tcd container://test/test/src runs \
+         agents in container://test"
+    );
+    assert!(editor.agents.sessions.is_empty());
+}
+
+#[test]
+fn a_mistyped_agent_name_is_reported_before_the_local_refusal() {
+    let mut editor = local_editor();
+    keys(&mut editor, ":Agent new nobody<CR>");
+    assert!(message_text(&editor).contains("no agent named nobody"));
+}
+
+#[test]
+fn an_unknown_agent_is_an_error() {
+    let mut editor = editor_with(AgentOverride::default());
     let effects = keys(&mut editor, ":Agent new nobody<CR>");
     assert!(agent_commands(&effects).is_empty());
     assert!(message_text(&editor).contains("no agent named nobody"));
@@ -323,16 +406,14 @@ fn the_header_names_the_agent_session_and_state() {
 
 #[test]
 fn a_failed_start_is_shown() {
-    let mut editor = Editor::new(
-        config(AgentOverride::default()),
-        Arc::new(ManualClock::default()),
-    );
+    let mut editor = editor_with(AgentOverride::default());
     keys(&mut editor, ":Agent new<CR>");
     send(
         &mut editor,
         AgentEvent::StartFailed {
             session: S,
             error: "claude-agent-acp is not installed: npm install".into(),
+            details: Vec::new(),
         },
     );
     assert!(message_text(&editor).contains("claude-agent-acp is not installed"));
@@ -957,7 +1038,7 @@ fn reject_deletes_a_file_the_turn_created() {
     assert_eq!(
         operation,
         TreeOperation::Remove {
-            location: Location::local(path("/test/new.rs")),
+            location: located("/test/new.rs"),
             directory: false,
         }
     );
@@ -1760,7 +1841,7 @@ fn a_new_file_the_turn_could_not_save_is_dropped_on_reject() {
             .any(|e| matches!(e, Effect::TreeOperation(_)))
     );
     assert!(transcript(&editor).contains("dropped /test/new.rs, which turn 1 did not save"));
-    let location = Location::local(path("/test/new.rs"));
+    let location = located("/test/new.rs");
     assert!(
         !editor
             .buffers()
@@ -1803,7 +1884,7 @@ fn deleting_a_created_file_the_user_changed_takes_its_buffer_too() {
         operation,
         result: Ok(()),
     }));
-    let location = Location::local(path("/test/new.rs"));
+    let location = located("/test/new.rs");
     assert!(
         !editor
             .buffers()
@@ -1908,7 +1989,7 @@ fn an_ssh_sign_in_leaves_the_agent_s_environment_off_its_command_line() {
     });
     let host = crate::core::location::SshHost::new(None, "host", None).expect("valid host");
     if let Some(session) = editor.agents.session_mut(S) {
-        session.env = EnvId::Ssh(host);
+        session.env = AgentHost::try_from(EnvId::Ssh(host)).expect("an agent host");
     }
     send(
         &mut editor,
@@ -1994,7 +2075,7 @@ fn the_version_from_before_a_turn_of_a_skip_listed_file_is_skip_listed() {
         review: Some(ReviewPolicy::OnDemand),
         ..AgentOverride::default()
     });
-    let location = Location::local(path("/test/a.rs"));
+    let location = located("/test/a.rs");
     let buffer = editor
         .buffers()
         .find(|b| b.location() == Some(&location))
@@ -2020,4 +2101,620 @@ fn the_version_from_before_a_turn_of_a_skip_listed_file_is_skip_listed() {
         .find(|b| b.kind() == BufferKind::DiffBase)
         .expect("a diff base");
     assert!(base.is_skip_listed());
+}
+
+// -------------------------------------------------------------------------------------------
+// The host check's question (plan agent-protection §4.5, §5.8).
+// -------------------------------------------------------------------------------------------
+
+const CONTAINER_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn host_files(n: usize) -> Finding {
+    Finding::HostFiles {
+        source: std::path::PathBuf::from(format!("/srv/{n}")),
+        destination: path(&format!("/mnt/{n}")),
+    }
+}
+
+fn host_question(editor: &mut Editor, container_id: &str, findings: Vec<Finding>) -> Vec<Effect> {
+    send(
+        editor,
+        AgentEvent::HostQuestion {
+            session: S,
+            host: test_host(),
+            container_id: container_id.into(),
+            findings,
+        },
+    )
+}
+
+/// An editor whose agent's container the service asks about.
+fn asked(findings: Vec<Finding>) -> Editor {
+    let mut editor = editor_with(AgentOverride::default());
+    keys(&mut editor, ":Agent new<CR>");
+    host_question(&mut editor, CONTAINER_ID, findings);
+    editor
+}
+
+/// The start among `effects`.
+fn start_of(effects: &[Effect]) -> Option<crate::core::agent::protocol::StartRequest> {
+    agent_commands(effects).into_iter().find_map(|c| match c {
+        AgentCommand::Start { start, .. } => Some(*start),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_weakened_container_is_asked_about_with_refuse_first() {
+    let editor = asked(vec![
+        Finding::Privileged,
+        Finding::HostNamespace(Namespace::Network),
+    ]);
+    assert_eq!(choices(&editor), vec!["Refuse", "Start anyway"]);
+    assert_eq!(
+        prompt_message(&editor),
+        "container://test weakens its isolation from this machine:\n  - it is privileged\n  - \
+         it shares the host's network\nAn agent there may reach this machine with your access."
+    );
+    let transcript = transcript(&editor);
+    assert!(transcript.contains("container://test weakens its isolation from this machine:"));
+    assert!(
+        transcript.contains("  - it shares the host's network"),
+        "{transcript}"
+    );
+}
+
+#[test]
+fn the_host_question_shows_at_most_eight_findings_and_the_transcript_has_all() {
+    let findings: Vec<Finding> = (0..12).map(host_files).collect();
+    let editor = asked(findings.clone());
+    let message = prompt_message(&editor);
+    assert_eq!(message.matches("\n  - ").count(), 7, "{message}");
+    assert!(
+        message.contains("\n  … and 5 more (see the agent transcript)"),
+        "{message}"
+    );
+    let transcript = transcript(&editor);
+    for finding in &findings {
+        assert!(transcript.contains(&finding.to_string()), "{finding}");
+    }
+}
+
+#[test]
+fn the_host_question_lists_fewer_findings_on_a_short_screen() {
+    let mut editor = editor_with(AgentOverride::default());
+    editor.handle(Event::Terminal(crate::core::event::TerminalEvent::Resize {
+        width: 80,
+        height: 8,
+    }));
+    keys(&mut editor, ":Agent new<CR>");
+    host_question(&mut editor, CONTAINER_ID, (0..6).map(host_files).collect());
+    let message = prompt_message(&editor);
+    // Eight rows: the container's line, the last line, and the choices leave four.
+    assert_eq!(message.matches("\n  - ").count(), 3, "{message}");
+    assert!(message.contains("… and 3 more"), "{message}");
+}
+
+#[test]
+fn refusing_the_container_fails_the_session_and_starts_nothing() {
+    for key in ["r", "<Esc>", "<CR>", "<C-c>"] {
+        let mut editor = asked(vec![Finding::Privileged]);
+        let effects = keys(&mut editor, key);
+        assert!(agent_commands(&effects).is_empty(), "{key}");
+        assert!(editor.prompt().is_none(), "{key}");
+        let refused = "refused: container://test weakens its isolation";
+        assert!(message_text(&editor).contains(refused), "{key}");
+        assert!(transcript(&editor).contains(refused), "{key}");
+        // Nothing is remembered: a restart asks again.
+        let effects = keys(&mut editor, ":Agent restart<CR>");
+        let start = start_of(&effects).expect("a start");
+        assert_eq!(start.acknowledged, None, "{key}");
+    }
+}
+
+#[test]
+fn starting_anyway_is_remembered_for_the_container_s_id() {
+    let mut editor = asked(vec![Finding::Privileged]);
+    let effects = keys(&mut editor, "s");
+    let acknowledged = Some(Acknowledged {
+        container_id: CONTAINER_ID.into(),
+        findings: vec![Finding::Privileged],
+    });
+    let start = start_of(&effects).expect("a start");
+    assert_eq!(start.env, test_host());
+    assert_eq!(start.acknowledged, acknowledged);
+    assert!(transcript(&editor).contains("starting anyway"));
+    // A restart, and another session on the same host, carry the answer.
+    let effects = keys(&mut editor, ":Agent restart<CR>");
+    assert_eq!(
+        start_of(&effects).and_then(|s| s.acknowledged),
+        acknowledged
+    );
+    let effects = keys(&mut editor, ":Agent new<CR>");
+    assert_eq!(
+        start_of(&effects).and_then(|s| s.acknowledged),
+        acknowledged
+    );
+}
+
+#[test]
+fn a_container_made_again_is_asked_about_again() {
+    let mut editor = asked(vec![Finding::Privileged]);
+    keys(&mut editor, "s");
+    // The service finds a container with another id under the same name.
+    let other = "f".repeat(64);
+    host_question(&mut editor, &other, vec![Finding::Privileged]);
+    assert_eq!(choices(&editor), vec!["Refuse", "Start anyway"]);
+    keys(&mut editor, "r");
+    // The answer for the old container is not sent for the new one.
+    let effects = keys(&mut editor, ":Agent restart<CR>");
+    assert_eq!(start_of(&effects).expect("a start").acknowledged, None);
+}
+
+#[test]
+fn stop_and_restart_remove_a_waiting_host_question() {
+    for command in ["stop", "restart"] {
+        let mut editor = editor_with(AgentOverride::default());
+        keys(&mut editor, ":Agent new<CR>");
+        // The question arrives while a command line is typed: it waits.
+        keys(&mut editor, &format!(":Agent {command}"));
+        host_question(&mut editor, CONTAINER_ID, vec![Finding::Privileged]);
+        assert!(editor.prompt().is_none(), "{command}");
+        keys(&mut editor, "<CR>");
+        assert!(editor.prompt().is_none(), "{command}: the question is gone");
+    }
+}
+
+#[test]
+fn a_late_answer_or_question_is_ignored() {
+    // A question for a session that is no longer starting is not asked.
+    let mut editor = ready();
+    host_question(&mut editor, CONTAINER_ID, vec![Finding::Privileged]);
+    assert!(editor.prompt().is_none());
+    assert!(!transcript(&editor).contains("weakens its isolation"));
+    // An answer after the session left `Starting` starts nothing.
+    let mut editor = asked(vec![Finding::Privileged]);
+    send(
+        &mut editor,
+        AgentEvent::StartFailed {
+            session: S,
+            error: "gone".into(),
+            details: Vec::new(),
+        },
+    );
+    let effects = keys(&mut editor, "s");
+    assert_eq!(start_of(&effects), None);
+}
+
+#[test]
+fn a_refused_container_lists_its_findings_in_the_transcript() {
+    let mut editor = editor_with(AgentOverride::default());
+    keys(&mut editor, ":Agent new<CR>");
+    send(
+        &mut editor,
+        AgentEvent::StartFailed {
+            session: S,
+            error: "container://test gives the agent control of this machine (see the agent \
+                    transcript)"
+                .into(),
+            details: vec![
+                "  - it mounts / at /host".into(),
+                "agents do not run where they can reach this machine".into(),
+            ],
+        },
+    );
+    let message = message_text(&editor);
+    assert!(!message.contains('\n'), "one line: {message}");
+    let transcript = transcript(&editor);
+    assert!(
+        transcript.contains("  - it mounts / at /host"),
+        "{transcript}"
+    );
+    assert!(transcript.contains("agents do not run where they can reach this machine"));
+}
+
+// -------------------------------------------------------------------------------------------
+// Files open on both sides of a bind mount (plan agent-protection §5.10).
+// -------------------------------------------------------------------------------------------
+
+/// `a.rs` of the project, as this machine names it: `/test` is a bind mount of `/home/me/app`.
+fn local_a() -> Location {
+    Location::local(path("/home/me/app/a.rs"))
+}
+
+/// Tells the editor that [`test_env`] is connected, with `/home/me/app` mounted at `/test`
+/// and a file mounted on its own at `/test/.env`.
+fn connect_mounted(editor: &mut Editor) {
+    use crate::core::remote::{EnvInfo, EnvState, MountMap, RemoteEvent};
+    let info = EnvInfo {
+        home: Some(path("/root")),
+        workdir: Some(path("/test")),
+        mounts: vec![MountMap {
+            local: path("/home/me/app"),
+            container: path("/test"),
+        }],
+        mount_points: vec![path("/test"), path("/test/.env")],
+    };
+    editor.handle(Event::Service(ServiceMessage::Remote(Box::new(
+        RemoteEvent::Status {
+            env: test_env(),
+            state: EnvState::Connected(info),
+        },
+    ))));
+}
+
+/// Answers the reads `effects` ask for from `files`; other files do not exist.
+fn answer_loads_from(
+    editor: &mut Editor,
+    effects: Vec<Effect>,
+    files: &[(Location, &str)],
+) -> Vec<Effect> {
+    let mut out = Vec::new();
+    for effect in effects {
+        let Effect::LoadFile {
+            buffer, location, ..
+        } = effect
+        else {
+            out.push(effect);
+            continue;
+        };
+        classify(editor, buffer);
+        let result = match files.iter().find(|(l, _)| *l == location) {
+            Some((_, text)) => Ok(loaded(text)),
+            None => Err(LoadFailure {
+                kind: LoadFailureKind::NotFound,
+                detail: "no such file".into(),
+            }),
+        };
+        out.extend(editor.handle(Event::Service(ServiceMessage::FileLoaded {
+            buffer,
+            result,
+        })));
+    }
+    out
+}
+
+/// Starts session 1 of the default agent and opens its pane.
+fn start_agent(editor: &mut Editor) {
+    keys(editor, ":Agent new<CR>");
+    send(
+        editor,
+        AgentEvent::Started {
+            session: S,
+            info: Box::new(AgentInfo {
+                session_id: "s-1".into(),
+                ..AgentInfo::default()
+            }),
+        },
+    );
+}
+
+/// An editor with writes allowed, where `a.rs` is open twice: in the container (the top
+/// left window), and on this machine below it, with an unsaved change of the user's
+/// (`ne\ntwo`).
+fn mirrored() -> Editor {
+    let mut editor = editor_with(AgentOverride {
+        allow_writes: Some(true),
+        ..AgentOverride::default()
+    });
+    connect_mounted(&mut editor);
+    let effects = editor.open(vec![local_a()]);
+    answer_loads_from(&mut editor, effects, &[(local_a(), "one\ntwo")]);
+    keys(&mut editor, "x:split<CR>");
+    let effects = editor.open(vec![located("/test/a.rs")]);
+    answer_loads_from(&mut editor, effects, &[(located("/test/a.rs"), "one\ntwo")]);
+    start_agent(&mut editor);
+    editor
+}
+
+fn local_buffer(editor: &Editor) -> Option<&crate::core::buffer::Buffer> {
+    let location = local_a();
+    editor.buffers().find(|b| b.location() == Some(&location))
+}
+
+fn local_text(editor: &Editor) -> String {
+    local_buffer(editor)
+        .map(|b| b.text().contents())
+        .unwrap_or_default()
+}
+
+fn local_modified(editor: &Editor) -> bool {
+    local_buffer(editor).is_some_and(|b| b.is_modified())
+}
+
+#[test]
+fn the_clean_start_counts_local_buffers_in_the_container_s_mount() {
+    let mut editor = mirrored();
+    let effects = send_prompt(&mut editor, "go");
+    assert!(agent_commands(&effects).is_empty());
+    assert_eq!(
+        choices(&editor),
+        ["Cancel", "Save and send", "Ignore and send"]
+    );
+    assert!(
+        prompt_message(&editor).ends_with(": /home/me/app/a.rs"),
+        "{}",
+        prompt_message(&editor)
+    );
+}
+
+#[test]
+fn a_local_buffer_outside_the_mount_does_not_hold_up_a_prompt() {
+    let mut editor = editor_with(AgentOverride::default());
+    connect_mounted(&mut editor);
+    let notes = Location::local(path("/home/me/notes.md"));
+    let effects = editor.open(vec![notes.clone()]);
+    answer_loads_from(&mut editor, effects, &[(notes, "notes")]);
+    keys(&mut editor, "x");
+    start_agent(&mut editor);
+    let effects = send_prompt(&mut editor, "go");
+    assert!(matches!(
+        agent_commands(&effects).as_slice(),
+        [AgentCommand::Prompt { turn: 1, .. }]
+    ));
+}
+
+#[test]
+fn a_write_through_a_mount_asks_when_the_local_buffer_has_unsaved_changes() {
+    let mut editor = mirrored();
+    send_prompt(&mut editor, "go");
+    keys(&mut editor, "i");
+    request(
+        &mut editor,
+        4,
+        write_request("/test/a.rs", Place::Inside, "agent\n"),
+    );
+    assert_eq!(choices(&editor), ["Yours", "Agent's"]);
+    let message = prompt_message(&editor);
+    assert!(
+        message.contains("which is open on this machine as /home/me/app/a.rs"),
+        "{message}"
+    );
+    let effects = keys(&mut editor, "y");
+    assert!(writes(&effects).is_empty());
+    assert!(matches!(
+        replies(&effects).as_slice(),
+        [(RequestId::Number(4), Reply::Error(_))]
+    ));
+    assert_eq!(local_text(&editor), "ne\ntwo");
+    assert_eq!(buffer_text(&editor, "/test/a.rs"), "one\ntwo");
+}
+
+#[test]
+fn keeping_the_agent_s_version_updates_the_local_buffer_and_raises_no_w12() {
+    let mut editor = mirrored();
+    send_prompt(&mut editor, "go");
+    keys(&mut editor, "i");
+    request(
+        &mut editor,
+        4,
+        write_request("/test/a.rs", Place::Inside, "agent\n"),
+    );
+    let effects = keys(&mut editor, "a");
+    assert_eq!(buffer_text(&editor, "/test/a.rs"), "agent");
+    assert_eq!(local_text(&editor), "agent");
+    let requests = writes(&effects);
+    let [save] = requests.as_slice() else {
+        panic!("expected one write, got {requests:?}");
+    };
+    assert_eq!(save.location, located("/test/a.rs"));
+    // Until the save is done, a change of the file is that save.
+    let local = local_buffer(&editor)
+        .map(|b| b.id())
+        .expect("the local buffer");
+    editor.handle(Event::Service(ServiceMessage::FileChanged {
+        buffer: local,
+        change: crate::core::event::ExternalChange::Changed(fingerprint(7)),
+    }));
+    assert!(editor.prompt().is_none());
+    assert!(local_modified(&editor));
+    let effects = written(&mut editor, save);
+    assert_eq!(replies(&effects), [(RequestId::Number(4), Reply::Written)]);
+    assert!(!local_modified(&editor));
+    assert_eq!(
+        local_buffer(&editor).and_then(|b| b.file().fingerprint),
+        Some(fingerprint(2))
+    );
+    // The watcher's check sees what the save wrote.
+    editor.handle(Event::Service(ServiceMessage::FileChanged {
+        buffer: local,
+        change: crate::core::event::ExternalChange::Changed(fingerprint(2)),
+    }));
+    assert!(editor.prompt().is_none(), "{:?}", editor.prompt());
+    // The user's version is one undo step back in the local buffer.
+    keys(&mut editor, "<C-w>t<C-w>ju");
+    assert_eq!(local_text(&editor), "ne\ntwo");
+}
+
+#[test]
+fn edits_made_while_the_save_runs_stay_changes_of_the_local_buffer() {
+    let mut editor = mirrored();
+    send_prompt(&mut editor, "go");
+    keys(&mut editor, "i");
+    request(
+        &mut editor,
+        4,
+        write_request("/test/a.rs", Place::Inside, "agent\n"),
+    );
+    let effects = keys(&mut editor, "a");
+    keys(&mut editor, "<C-w>t<C-w>jx");
+    assert_eq!(local_text(&editor), "gent");
+    let requests = writes(&effects);
+    written(&mut editor, requests.first().expect("a write"));
+    assert!(local_modified(&editor));
+    // The file is the save's, so its change raises no question.
+    assert_eq!(
+        local_buffer(&editor).and_then(|b| b.file().fingerprint),
+        Some(fingerprint(2))
+    );
+}
+
+#[test]
+fn a_failed_save_through_a_mount_leaves_the_local_buffer_changed() {
+    let mut editor = mirrored();
+    send_prompt(&mut editor, "go");
+    keys(&mut editor, "i");
+    request(
+        &mut editor,
+        4,
+        write_request("/test/a.rs", Place::Inside, "agent\n"),
+    );
+    let effects = keys(&mut editor, "a");
+    let requests = writes(&effects);
+    failed(&mut editor, requests.first().expect("a write"));
+    assert_eq!(local_text(&editor), "agent");
+    assert!(local_modified(&editor));
+    assert_eq!(
+        local_buffer(&editor).and_then(|b| b.file().fingerprint),
+        Some(fingerprint(1))
+    );
+}
+
+/// A turn wrote `/test/a.rs` while its local buffer had no unsaved changes; the save is
+/// done and the turn ended. Then the user changed the local buffer.
+fn rejecting_under_a_local_change() -> Editor {
+    let mut editor = editor_with(AgentOverride {
+        allow_writes: Some(true),
+        review: Some(ReviewPolicy::OnDemand),
+        ..AgentOverride::default()
+    });
+    connect_mounted(&mut editor);
+    let effects = editor.open(vec![local_a()]);
+    answer_loads_from(&mut editor, effects, &[(local_a(), "one\ntwo")]);
+    keys(&mut editor, ":split<CR>");
+    let effects = editor.open(vec![located("/test/a.rs")]);
+    answer_loads_from(&mut editor, effects, &[(located("/test/a.rs"), "one\ntwo")]);
+    start_agent(&mut editor);
+    send_prompt(&mut editor, "go");
+    let effects = request(
+        &mut editor,
+        4,
+        write_request("/test/a.rs", Place::Inside, "ONE\n"),
+    );
+    assert!(
+        editor.prompt().is_none(),
+        "nothing of the user's is unsaved"
+    );
+    let requests = writes(&effects);
+    written(&mut editor, requests.first().expect("a write"));
+    end_turn(&mut editor, 1);
+    keys(&mut editor, "<C-w>t<C-w>jx<C-w>b");
+    assert_eq!(local_text(&editor), "ne\ntwo");
+    editor
+}
+
+#[test]
+fn reject_asks_when_the_local_buffer_changed_after_the_turn() {
+    let mut editor = rejecting_under_a_local_change();
+    let effects = keys(&mut editor, ":Agent reject<CR>");
+    assert!(writes(&effects).is_empty());
+    assert_eq!(choices(&editor), ["Keep it", "Restore"]);
+    keys(&mut editor, "k");
+    assert_eq!(buffer_text(&editor, "/test/a.rs"), "ONE");
+    assert_eq!(local_text(&editor), "ne\ntwo");
+    assert!(transcript(&editor).contains("kept /test/a.rs as it is"));
+}
+
+#[test]
+fn restoring_under_a_local_change_puts_the_old_text_in_both_buffers() {
+    let mut editor = rejecting_under_a_local_change();
+    keys(&mut editor, ":Agent reject<CR>");
+    let effects = keys(&mut editor, "r");
+    assert_eq!(buffer_text(&editor, "/test/a.rs"), "one\ntwo");
+    assert_eq!(local_text(&editor), "one\ntwo");
+    let requests = writes(&effects);
+    let [save] = requests.as_slice() else {
+        panic!("expected one write, got {requests:?}");
+    };
+    written(&mut editor, save);
+    assert!(!local_modified(&editor));
+    assert!(transcript(&editor).contains("restored /test/a.rs"));
+}
+
+/// An editor whose only file buffer is `file` on this machine, read as `text` and changed
+/// with `x`, with the agent's pane open.
+fn local_only(file: &Location, text: &str) -> Editor {
+    let mut editor = editor_with(AgentOverride::default());
+    connect_mounted(&mut editor);
+    let effects = editor.open(vec![file.clone()]);
+    answer_loads_from(&mut editor, effects, &[(file.clone(), text)]);
+    keys(&mut editor, "x");
+    start_agent(&mut editor);
+    editor
+}
+
+fn read_request(file: &str) -> crate::core::agent::protocol::AgentRequest {
+    crate::core::agent::protocol::AgentRequest::ReadFile {
+        path: path(file),
+        place: Place::Inside,
+        line: None,
+        limit: None,
+    }
+}
+
+#[test]
+fn reads_through_a_mount_come_from_the_local_buffer() {
+    let mut editor = local_only(&local_a(), "one\ntwo");
+    send_prompt(&mut editor, "go");
+    keys(&mut editor, "i");
+    let effects = request(&mut editor, 3, read_request("/test/a.rs"));
+    assert_eq!(
+        replies(&effects),
+        [(RequestId::Number(3), Reply::Content("ne\ntwo\n".into()))]
+    );
+}
+
+#[test]
+fn reads_of_a_file_mounted_on_its_own_never_come_from_the_folder_s_buffer() {
+    let env_file = Location::local(path("/home/me/app/.env"));
+    let mut editor = local_only(&env_file, "TOKEN=1");
+    send_prompt(&mut editor, "go");
+    keys(&mut editor, "i");
+    let effects = request(&mut editor, 3, read_request("/test/.env"));
+    assert!(replies(&effects).is_empty());
+    assert!(matches!(
+        agent_commands(&effects).as_slice(),
+        [AgentCommand::ReadFile { .. }]
+    ));
+}
+
+#[test]
+fn agent_add_on_a_local_file_in_the_mount_sends_its_container_path() {
+    let mut editor = local_only(&local_a(), "one\ntwo");
+    keys(&mut editor, "<C-w>h:2Agent add<CR>");
+    assert_eq!(message_text(&editor), "guru: attached a.rs:2-2");
+    keys(&mut editor, "<C-w>l<C-w>j");
+    send_prompt(&mut editor, "explain");
+    // The local buffer's change holds the prompt up: it is sent anyway.
+    let effects = keys(&mut editor, "i");
+    match agent_commands(&effects).as_slice() {
+        [AgentCommand::Prompt { blocks, .. }] => assert_eq!(
+            blocks.get(1),
+            Some(&PromptBlock::Resource {
+                path: path("/test/a.rs"),
+                lines: Some((2, 2)),
+                text: "two\n".into(),
+            })
+        ),
+        other => panic!("expected a prompt, got {other:?}"),
+    }
+}
+
+#[test]
+fn agent_add_on_a_file_the_agent_cannot_reach_sends_its_text_with_its_name() {
+    let notes = Location::local(path("/home/me/notes.md"));
+    let mut editor = local_only(&notes, "my notes");
+    keys(&mut editor, "<C-w>h:Agent add<CR>");
+    assert_eq!(message_text(&editor), "guru: attached /home/me/notes.md");
+    keys(&mut editor, "<C-w>l<C-w>j");
+    let effects = send_prompt(&mut editor, "explain");
+    match agent_commands(&effects).as_slice() {
+        [AgentCommand::Prompt { blocks, .. }] => assert_eq!(
+            blocks.get(1),
+            Some(&PromptBlock::Text(
+                "The file /home/me/notes.md, which you cannot open:\ny notes\n".into()
+            ))
+        ),
+        other => panic!("expected a prompt, got {other:?}"),
+    }
 }

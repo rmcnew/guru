@@ -24,7 +24,7 @@ use super::registry::EnvRegistry;
 use crate::core::editor::Editor;
 use crate::core::event::{
     JobEnd, JobSpec, ServiceMessage, ShellJob, ShellMode, ShellOutcome, TerminalEvent,
-    prompt_ignores,
+    check_shell_job, prompt_ignores,
 };
 use crate::core::location::EnvId;
 use crate::core::text::make_visible;
@@ -595,6 +595,9 @@ async fn run_with_terminal(
     env: &EnvHandle,
     job: &ShellJob,
 ) -> Result<ShellOutcome, String> {
+    // An agent's sign-in never runs here (plan agent-protection E7); the event loop checked
+    // before it released the terminal, and this checks again where the process starts.
+    check_shell_job(job)?;
     let spec = shell_command(job)
         .stdin(StdioSpec::Inherit)
         .stdout(StdioSpec::Inherit)
@@ -807,6 +810,7 @@ impl Screen for TerminalScreen<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::event::ShellOrigin;
     use crate::core::location::{EnvId, EnvPath};
     use crate::env::LocalEnv;
 
@@ -826,7 +830,36 @@ mod tests {
                 limit,
             },
             environment: Vec::new(),
+            origin: ShellOrigin::User,
         }
+    }
+
+    /// An agent's sign-in that would run on the local machine: a bug in the core.
+    fn local_sign_in() -> ShellJob {
+        let id: crate::core::location::EnvId = "ssh://build-01".parse().expect("an id");
+        let host = crate::core::agent::placement::AgentHost::try_from(id).expect("a host");
+        ShellJob {
+            id: 7,
+            env: crate::core::location::EnvId::Local,
+            cwd: None,
+            shell: "sh".to_string(),
+            command: Some("exit 3".to_string()),
+            mode: ShellMode::Terminal { prompt: false },
+            environment: Vec::new(),
+            origin: ShellOrigin::AgentSignIn(host),
+        }
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "contracts are checked only with debug assertions"
+    )]
+    #[should_panic(expected = "an agent's sign-in runs only where the agent runs")]
+    async fn run_with_terminal_refuses_a_local_agent_sign_in() {
+        // Plan agent-protection E7, where the process starts.
+        let local = EnvHandle::new(Arc::new(LocalEnv::new()));
+        let _ = run_with_terminal(&local, &local, &local_sign_in()).await;
     }
 
     async fn run(job: ShellJob) -> Result<ShellOutcome, String> {

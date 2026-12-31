@@ -32,8 +32,10 @@ attach`, or `:Container up` for a Dev Container), shell commands, `:grep`, `:mak
 language servers run there, and it asks for SSH passwords and passphrases on its command line.
 It hosts AI coding agents that speak the Agent Client Protocol, such as Claude
 (`claude-agent-acp`) and Google Antigravity (`agy acp`), in a pane beside your files
-(`:Agent`, `<Leader>aa`): the agent runs in the project, wherever the project is, reads your
-buffers with their unsaved changes, and writes files and runs commands only when you allow it;
+(`:Agent`, `<Leader>aa`): the agent runs in the project's devcontainer or on an SSH host,
+never on your own machine, and only once guru has checked that the place cannot reach your
+machine; it reads your buffers with their unsaved changes, and writes files and runs commands
+only when you allow it;
 each turn's changes are saved, can be reviewed in diff mode, and can be rejected
 (`:help agent`). `:help` documents every command, option, key, and configuration key; the
 remaining planned features (hex editing) are described in the
