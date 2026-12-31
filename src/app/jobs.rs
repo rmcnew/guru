@@ -458,6 +458,10 @@ async fn run_captured(
     job: ShellJob,
     cancel: &CancellationToken,
 ) -> Result<ShellOutcome, String> {
+    // An agent's sign-in never runs here (plan agent-protection E7): the dispatcher checked,
+    // and every place a shell job's process starts checks again (review agent-protection
+    // L-1).
+    check_shell_job(&job)?;
     let ShellMode::Captured { input, limit } = &job.mode else {
         return Err("guru: a command that needs the terminal was run without one".to_string());
     };
@@ -860,6 +864,25 @@ mod tests {
         // Plan agent-protection E7, where the process starts.
         let local = EnvHandle::new(Arc::new(LocalEnv::new()));
         let _ = run_with_terminal(&local, &local, &local_sign_in()).await;
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "contracts are checked only with debug assertions"
+    )]
+    #[should_panic(expected = "an agent's sign-in runs only where the agent runs")]
+    async fn run_captured_refuses_a_local_agent_sign_in() {
+        // Review agent-protection L-1: only the dispatcher checked captured jobs.
+        let local = EnvHandle::new(Arc::new(LocalEnv::new()));
+        let job = ShellJob {
+            mode: ShellMode::Captured {
+                input: None,
+                limit: 1 << 20,
+            },
+            ..local_sign_in()
+        };
+        let _ = run_captured(&local, job, &CancellationToken::new()).await;
     }
 
     async fn run(job: ShellJob) -> Result<ShellOutcome, String> {

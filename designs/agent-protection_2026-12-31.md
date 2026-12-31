@@ -1,3 +1,176 @@
+# Design: Agent Protection
+
+- **Status:** phases P1–P4 and P6 of the
+  [plan](../plans/agent-protection_2026-12-31.md) are built. P5, which offers a local
+  project's devcontainer, waits for phases P2 and P3 of the
+  [devcontainer-detection plan](../plans/feature-devcontainer-detection_2026-12-26.md).
+- **What this part is:** the settled design, including the corrections made after the code
+  review of 2026-12-31. The plan holds the reasoning, the test plan, and the traceability. The
+  design review of the plan's first draft follows this part, as it was written.
+- **Where it goes:** under the plan's Q7, this document moves to `designs/completed/` once P5
+  is built.
+
+## D42: where agents run
+
+Design D24 ([initial design](completed/initial_design_2026-12-13.md) §16.2) stays: an agent
+runs in the project's environment, with the tab page's working directory as the project root.
+D42 adds that this environment is a devcontainer or an SSH host. It is never the machine guru
+runs on, and never a place from which the agent can reach this machine's files, its
+credentials, or guru's own connections. No configuration key, project file, command-line
+option, environment variable, `:` command, Cargo feature, or test hook turns the rule off.
+
+## Enforcement
+
+| # | Where | Check |
+|---|-------|-------|
+| E1 | `Editor::agent_new` | `AgentHost::try_from` refuses a local working directory before anything is created |
+| E2 | Types | `AgentHost` cannot hold `EnvId::Local`; `StartRequest.env` and `ShellOrigin::AgentSignIn` carry it |
+| E3 | `env::AgentEnvs::resolve` | Never returns the local environment |
+| E4 | The session's start task | `placement::assess` on the host's facts |
+| E5 | `acp::run_agent`, before the spawn | The environment is not local |
+| E6 | Agents' terminals and file reads | Go through `AgentEnvs` |
+| E7 | `core::event::check_shell_job` | An agent's sign-in runs only where the agent runs. It is checked by the dispatcher, by `event_loop::carry_out` before the terminal is released, by `jobs::run_with_terminal`, and by `jobs::run_captured` |
+| E8 | `tests/layering.rs` | `src/acp/` names no route to the local environment. This is a tripwire, not the enforcement |
+| E9 | `env/ssh.rs` | Every `ssh` that guru runs clears forwarding. Control-socket names hash the tag `guru-ssh-2`, so a master started without these options is never reused |
+| E10 | `env/container.rs` | Every command after `inspect` names the container by the `Id` that was inspected |
+
+E3, E5, and E7 are contracts that also hold in release builds. Each repeats its check in its
+body, logs a violation with `core::violation::report`, and fails the start or the job.
+
+## The host check
+
+`Environment::agent_host_facts` reports what an environment is. Its default implementation
+fails, so an environment type that has not implemented it can never hold an agent. `LocalEnv`
+reports `HostFacts::Local`, which is always refused. `EnvHandle` checks that the facts are of
+the environment's own kind.
+
+The facts are gathered in the session's start task (`Phase::Checking`), which `:Agent stop`
+cancels. They are kept for the connection, and only when the check succeeds.
+`placement::assess(facts, local dirs, acknowledgement)` returns `Allowed`, `Ask(findings)`,
+or `Refused`. A refusing finding always wins and cannot be acknowledged. Asking findings
+need an acknowledgement for the same container id.
+
+**Paths on this machine.** `env::hostpath::resolve_near` resolves every path the check
+compares: guru's directories, the home directory, the sockets, the project folder, and each
+mount's source. It works one component at a time, as the kernel does when it opens a path.
+Each symbolic link is replaced by where it leads, even when the target does not exist yet,
+and components that do not exist are appended as they are. A loop of links, a component that
+cannot be inspected, or a relative path leaves the path only normalized, and the mount then
+gets an `Unresolved` finding.
+
+**Containers.** Only devcontainers can hold an agent: containers that carry the Dev Containers
+CLI's labels. The facts are the inspected `Id` (64 hex digits), `HostConfig`, and every
+declared mount, including the ones that `verify_mounts` drops. A named volume counts as a
+mount when it is a volume of the `local` driver and either of these holds:
+
+- it binds a host path: `bind` or `rbind` appears in its `type` option, as Podman writes it,
+  or in its `o` option, as Docker does;
+- it mounts a disk device or an image file of this machine: `device` is a path here.
+
+A `tmpfs` volume, and one kept in the engine's own storage, do not count. A `local` volume of
+a network share makes the check fail (`EngineProblem::VolumeShare`), because the share may be
+served from this machine. Volumes of other drivers count as the engine's own storage.
+
+The project folder is the one that `devcontainer.local_folder` names. It counts only if the
+container bind-mounts exactly that folder and it does not hold the home directory or any of
+guru's directories. The findings come in two tiers:
+
+| Tier | Findings |
+|------|----------|
+| Refuse | A mount of `/`, of the home directory, or of a directory that holds it (`RootOrHome` says which). A mount that overlaps one of guru's directories, in either direction. A mount that overlaps, in either direction, a socket that starts programs here or a directory of such sockets: engine sockets, the session bus, `/run/user/{euid}/systemd`, and the paths in `DOCKER_HOST` and `CONTAINER_HOST` |
+| Ask | Privileged mode; the host's process, network, or IPC namespace; relaxed confinement; host devices; added capabilities; a mount that overlaps `~/.ssh` or `$SSH_AUTH_SOCK`; a mounted socket; an unresolved source; host files outside the project folder |
+
+**SSH hosts.** Before the first agent on a connection, guru writes a new random token to a
+private file (0600, made with `O_EXCL` and `O_NOFOLLOW`) in each of four directories: the
+control directory, the home directory, the state directory, and the configuration directory.
+It then asks the host to read the same paths, which it passes as positional parameters, with
+a 15-second timeout. A match in the control directory means the host is this machine
+(`SameMachine`); a match in any of the others means a shared directory (`SharedDirectory`).
+Both are refused, and so is a host where the check cannot run (`Unchecked`). Probe files that
+a stopped guru left behind are removed at startup once they are an hour old. That cleanup
+lists, inspects, and removes them only through the directory it opened, never by its path
+again.
+
+**The question.** For asking findings, guru asks `[R]efuse, (S)tart anyway`. It lists up to
+eight findings, fewer on a short screen, and the transcript lists them all. "Start anyway" is
+remembered for that container's id until guru exits.
+
+## Files on both sides of a bind mount
+
+`EnvInfo` carries the verified bind mounts (`MountMap`) and every mount point.
+`EnvInfo::local_path` maps a container path through the longest mount that covers it, and
+refuses when a deeper mount point lies between them. `container_path` is its inverse.
+
+- Unsaved changes in the file's local buffer count as the user's in three places: the check
+  before a prompt is sent, an agent's write (the Keep question), and a reject (the
+  RestoreChanged question).
+- Every read local buffer of the file takes the text that each agent save writes, or that a
+  reject restores, as one undo step. If the buffer had changes of the user's, this happens
+  only once the user chooses the agent's version. While the save waits, or after it fails
+  while the buffer still holds that text, the text is the agent's, so the agent's next write
+  asks nothing. The file watcher ignores the buffer until the last queued save of the file is
+  done. The buffer then takes that save's fingerprint, and it is marked saved if it holds the
+  file's text. Edits made in the meantime stay the user's.
+- When an agent's command ends, guru checks the local buffers of files in the container's
+  mounts as well as the container's own buffers.
+- When a rejected turn deletes a file it created, or drops one it never saved, the file's
+  local buffer goes too.
+- A read of a file that no container buffer holds is served from the local buffer.
+  `:Agent add` on a local buffer sends the container path; a file the agent cannot reach goes
+  as text, with its name.
+
+## Decisions
+
+D1–D12 are settled as the plan's §11 proposes them, and Q1–Q9 as it recommends:
+
+- D1: the local environment is refused even when guru itself runs in a container.
+- D2: there is no bypass for tests; tests use a fake container engine.
+- D3: only devcontainers count as containers for agents.
+- D4: forwarding is cleared on every `ssh` that guru runs.
+- D5: SSH hosts are checked with token probes, and the check fails closed.
+- D6: container findings come in two tiers, and answers are remembered by container id.
+- D7: the host-facts method fails closed by default.
+- D8: P5 offers a devcontainer and never starts one silently.
+- D9: P6 maps verified mounts.
+- D10: D42 is added to D24.
+- D11: containers are named by their inspected id.
+- D12: control-socket names are salted.
+
+## Accepted risks
+
+These are the risks of the plan's §6.2:
+
+- the user's own answers to the questions;
+- the engine and `ssh` programs that the user configured;
+- the network reachable from the chosen host;
+- directories that the host sees under another path;
+- labels set by anyone who has the engine;
+- the limits of the scanner;
+- container escapes;
+- credentials kept inside the devcontainer.
+
+Two more follow from the design as built:
+
+- **Volumes of other drivers.** Their storage counts as the engine's own, so a plugin that
+  binds host directories is not seen.
+- **Local buffers opened under another name.** A local buffer opened through a symbolic link
+  to the mounted folder is not matched with the container's buffer. The file watcher's W12
+  question still asks before it is overwritten.
+
+## Corrections after the code review of 2026-12-31
+
+| Finding | Correction | Regression tests |
+|---------|------------|------------------|
+| H-1 | `resolve_near` follows dangling links to their targets | `env/hostpath.rs::resolve_near_follows_a_dangling_link_to_where_it_leads`, `::resolve_near_follows_a_chain_of_dangling_relative_links`, `::resolve_near_refuses_a_loop_behind_a_dangling_link_and_relative_paths`; `env/container.rs::a_dangling_link_in_the_project_and_a_podman_bind_volume_are_refused` |
+| H-2 | Host-control and SSH-agent paths are compared in both directions | `placement/tests.rs::engine_sockets_the_session_bus_and_user_systemd_are_refused` (now with `systemd/private`) |
+| H-3 | Volumes: `type=bind`, devices and image files, network shares | `env/container.rs::podman_s_bind_volumes_without_o_count_as_bind_mounts`, `::a_volume_of_a_device_or_image_here_counts_as_a_mount_of_it`, `::a_volume_of_a_network_share_fails_the_check` |
+| M-1 | Every read local buffer follows; the agent owns the text while a save waits or after it fails; mounts are checked when a command ends; deletions take the local buffer | `core/editor/agent_tests.rs::an_unchanged_local_buffer_takes_the_agent_s_write_and_raises_no_w11`, `::a_second_write_while_the_first_is_saved_asks_nothing_of_the_local_buffer`, `::reads_after_a_write_through_a_mount_get_the_agent_s_text_from_the_local_buffer`, `::a_command_that_ends_checks_local_buffers_in_the_container_s_mount`, `::deleting_a_created_file_takes_its_local_buffer_too`, `::dropping_a_created_file_that_was_never_saved_takes_its_local_buffer_too`, and `::a_failed_save_through_a_mount_leaves_the_local_buffer_changed` (extended) |
+| L-1 | Probe cleanup works through the opened directory; `run_captured` checks the job | `env/probe.rs::stale_probes_are_removed_from_the_directory_opened_even_if_its_path_moves`; `app/jobs.rs::run_captured_refuses_a_local_agent_sign_in` |
+| L-2 | `RootOrHome` names what is mounted; the Keep question names both buffers and says that `u` brings changes back | `placement/tests.rs::a_directory_above_home_is_not_called_the_home_directory`; `agent_tests.rs::a_write_asks_once_naming_both_buffers_when_both_have_changes` |
+| L-3 | This record. The crate's version stays at 0.1.2 until the release that ships non-local agents, which is the maintainer's to cut | — |
+
+---
+
 # Design Review: Agent Protection Plan (`plans/agent-protection_2026-12-31.md`)
 
 - **Plan Reviewed:** [agent-protection_2026-12-31.md](file:///workspaces/guru/plans/agent-protection_2026-12-31.md) (commit `95111b440df5cd5033dfffa3faa8707409b8ab68f36707108d65b6c23120bb4e` on branch `agent-protection`)

@@ -512,36 +512,63 @@ fn relaxes(option: &str) -> bool {
         )
 }
 
-/// Parses `volume inspect`'s JSON: `Some(Some(dir))` for a volume of the `local` driver whose
-/// options bind the host directory `dir` (`o` holds `bind`, and `device` names it), which is a
-/// bind mount of `dir`; `Some(None)` for another volume; `None` if it is unreadable.
-pub(super) fn parse_volume(json: &str) -> Option<Option<PathBuf>> {
-    let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    let volume = value.as_array()?.first()?;
-    let driver = volume.get("Driver")?.as_str()?;
+/// Parses `volume inspect`'s JSON (review agent-protection H-3): `Ok(Some(path))` for a
+/// volume of the `local` driver that mounts something of this machine at `path`, which then
+/// counts as a bind mount of it: a host directory it binds (`bind` or `rbind` in `type`, as
+/// Podman writes it, or in `o`, as Docker does), or a device or image file it mounts (another
+/// `type`, with `device` a path). `Ok(None)` for a volume in the engine's own storage, a
+/// `tmpfs`, or a volume of another driver. A `local` volume of a network share (`device`
+/// not a path here, such as `:/export` or `//server/share`, or `addr=` in `o`) is
+/// [`EngineProblem::VolumeShare`], since it may be served from this machine, and an
+/// unreadable report, or a bind of no path, is [`EngineProblem::Volume`].
+pub(super) fn parse_volume(json: &str) -> Result<Option<PathBuf>, EngineProblem> {
+    let value: serde_json::Value = serde_json::from_str(json).map_err(|_| EngineProblem::Volume)?;
+    let volume = value
+        .as_array()
+        .and_then(|volumes| volumes.first())
+        .ok_or(EngineProblem::Volume)?;
+    let driver = volume
+        .get("Driver")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(EngineProblem::Volume)?;
+    if driver != "local" {
+        return Ok(None);
+    }
     let option = |key: &str| {
         volume
             .get("Options")
             .and_then(|options| options.get(key))
             .and_then(serde_json::Value::as_str)
     };
-    let binds = option("o").is_some_and(|o| {
-        o.split(',')
-            .any(|part| matches!(part.trim(), "bind" | "rbind"))
-    });
-    match (driver, binds, option("device")) {
-        ("local", true, Some(device)) if device.starts_with('/') => {
-            Some(Some(PathBuf::from(device)))
+    let mount_options = || {
+        option("o")
+            .into_iter()
+            .flat_map(|o| o.split(','))
+            .map(str::trim)
+    };
+    let kind = option("type").map(str::trim);
+    let binds = matches!(kind, Some("bind" | "rbind"))
+        || mount_options().any(|part| matches!(part, "bind" | "rbind"));
+    // A path of this machine; `//server/share` names a share.
+    let here = |device: &str| device.starts_with('/') && !device.starts_with("//");
+    match option("device") {
+        Some(device) if binds && here(device) => Ok(Some(PathBuf::from(device))),
+        // It binds something, but no path guru can compare.
+        _ if binds => Err(EngineProblem::Volume),
+        // The engine's own storage, or memory: the device of a tmpfs is only a name.
+        None => Ok(None),
+        Some(_) if kind == Some("tmpfs") => Ok(None),
+        Some(_) if mount_options().any(|part| part.starts_with("addr=")) => {
+            Err(EngineProblem::VolumeShare)
         }
-        // It binds something, but what is unreadable.
-        ("local", true, _) => None,
-        _ => Some(None),
+        Some(device) if here(device) => Ok(Some(PathBuf::from(device))),
+        Some(_) => Err(EngineProblem::VolumeShare),
     }
 }
 
 /// Reads an engine's reports as the host check does, for the fuzz target in `tests/fuzz.rs`
 /// (plan agent-protection §9): the container's id, if `inspect`'s output is accepted, and what
-/// `volume inspect`'s output gives ([`parse_volume`]).
+/// `volume inspect`'s output gives ([`parse_volume`]), `None` if the check fails on it.
 #[doc(hidden)]
 #[must_use]
 pub fn read_engine_reports(
@@ -553,7 +580,7 @@ pub fn read_engine_reports(
         let _ = (&inspected.declared, &inspected.isolation);
         inspected.id
     });
-    (id, parse_volume(volume))
+    (id, parse_volume(volume).ok())
 }
 
 /// Resolves the host paths of the container's mounts and of its project folder on this
@@ -1118,7 +1145,7 @@ impl ContainerEnv {
         Ok(facts)
     }
 
-    /// The host directory the named volume binds, if it is a bind volume ([`parse_volume`]).
+    /// The path of this machine the named volume mounts, if it mounts one ([`parse_volume`]).
     async fn volume_device(&self, name: &str) -> Result<Option<PathBuf>, EnvError> {
         let args: Vec<OsString> = ["volume", "inspect", "--", name]
             .map(OsString::from)
@@ -1127,8 +1154,7 @@ impl ContainerEnv {
         if out.code != Some(0) {
             return Err(unreadable(EngineProblem::Volume));
         }
-        parse_volume(&String::from_utf8_lossy(&out.stdout))
-            .ok_or_else(|| unreadable(EngineProblem::Volume))
+        parse_volume(&String::from_utf8_lossy(&out.stdout)).map_err(unreadable)
     }
 
     /// Runs the engine with `args` and waits, feeding `input` to it.
@@ -2847,31 +2873,92 @@ esac
                 r#"[{"Name": "v", "Driver": "local",
                      "Options": {"type": "none", "o": "bind", "device": "/home/u"}}]"#
             ),
-            Some(Some(PathBuf::from("/home/u")))
+            Ok(Some(PathBuf::from("/home/u")))
         );
         assert_eq!(
             parse_volume(r#"[{"Driver": "local", "Options": {"o": "rw,rbind", "device": "/x"}}]"#),
-            Some(Some(PathBuf::from("/x")))
+            Ok(Some(PathBuf::from("/x")))
         );
         assert_eq!(
             parse_volume(r#"[{"Driver": "local", "Options": {}}]"#),
-            Some(None)
+            Ok(None)
         );
         assert_eq!(
             parse_volume(r#"[{"Driver": "local", "Options": null}]"#),
-            Some(None)
+            Ok(None)
         );
         assert_eq!(
             parse_volume(r#"[{"Driver": "nfs", "Options": {"o": "bind", "device": "/x"}}]"#),
-            Some(None)
+            Ok(None)
         );
         // It binds something, but not a path guru can compare: unreadable.
         assert_eq!(
             parse_volume(r#"[{"Driver": "local", "Options": {"o": "bind", "device": "x"}}]"#),
-            None
+            Err(EngineProblem::Volume)
         );
-        assert_eq!(parse_volume("[]"), None);
-        assert_eq!(parse_volume("not json"), None);
+        assert_eq!(
+            parse_volume(r#"[{"Driver": "local", "Options": {"type": "bind"}}]"#),
+            Err(EngineProblem::Volume)
+        );
+        assert_eq!(parse_volume("[]"), Err(EngineProblem::Volume));
+        assert_eq!(parse_volume("not json"), Err(EngineProblem::Volume));
+    }
+
+    #[test]
+    fn podman_s_bind_volumes_without_o_count_as_bind_mounts() {
+        // Review agent-protection H-3: `podman volume create -o type=bind -o device=/home/me`.
+        for kind in ["bind", "rbind", " bind "] {
+            let json = format!(
+                r#"[{{"Name": "v", "Driver": "local",
+                     "Options": {{"type": "{kind}", "device": "/home/me"}}}}]"#
+            );
+            assert_eq!(
+                parse_volume(&json),
+                Ok(Some(PathBuf::from("/home/me"))),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_volume_of_a_device_or_image_here_counts_as_a_mount_of_it() {
+        assert_eq!(
+            parse_volume(
+                r#"[{"Driver": "local", "Options": {"type": "ext4", "device": "/dev/sda1"}}]"#
+            ),
+            Ok(Some(PathBuf::from("/dev/sda1")))
+        );
+        assert_eq!(
+            parse_volume(
+                r#"[{"Driver": "local",
+                     "Options": {"o": "loop", "device": "/home/me/disk.img"}}]"#
+            ),
+            Ok(Some(PathBuf::from("/home/me/disk.img")))
+        );
+        // A tmpfs is memory, whatever its device is called.
+        assert_eq!(
+            parse_volume(
+                r#"[{"Driver": "local", "Options": {"type": "tmpfs", "device": "tmpfs"}}]"#
+            ),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn a_volume_of_a_network_share_fails_the_check() {
+        for options in [
+            r#"{"type": "nfs", "o": "addr=10.0.0.1,rw", "device": ":/export/home"}"#,
+            r#"{"type": "nfs", "o": "addr=127.0.0.1", "device": "/export/home"}"#,
+            r#"{"type": "cifs", "o": "username=me", "device": "//server/share"}"#,
+            r#"{"type": "nfs4", "device": "server:/export"}"#,
+        ] {
+            let json = format!(r#"[{{"Driver": "local", "Options": {options}}}]"#);
+            assert_eq!(
+                parse_volume(&json),
+                Err(EngineProblem::VolumeShare),
+                "{options}"
+            );
+        }
     }
 
     #[test]
@@ -3055,6 +3142,83 @@ esac
         assert_eq!(
             error.check_failure(),
             Some(&CheckFailure::Engine(EngineProblem::Volume))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dangling_link_in_the_project_and_a_podman_bind_volume_are_refused() {
+        // Review agent-protection H-1 and H-3: neither may pass as the project's own files.
+        use crate::core::agent::placement::{Assessment, Finding, GuruDir, PlacementError, assess};
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let root = dir.path().canonicalize().expect("canonical");
+        let home = root.join("home");
+        let project = home.join("src/app");
+        std::fs::create_dir_all(&project).expect("mkdir");
+        // guru has not made its configuration directory yet.
+        let config = home.join(".config/guru");
+        std::os::unix::fs::symlink(&config, project.join(".guru-link")).expect("link");
+        let json = serde_json::json!([{
+            "Id": ID,
+            "Name": "fake",
+            "State": {"Running": true},
+            "Config": {
+                "WorkingDir": "/",
+                "Labels": {"devcontainer.local_folder": project.to_string_lossy()},
+            },
+            "HostConfig": {},
+            "Mounts": [
+                {"Type": "bind", "Source": project.to_string_lossy(),
+                 "Destination": "/workspaces/app", "RW": true},
+                {"Type": "bind", "Source": project.join(".guru-link").to_string_lossy(),
+                 "Destination": "/mnt/cfg", "RW": true},
+                {"Type": "volume", "Name": "home", "Destination": "/h", "RW": true},
+            ],
+        }]);
+        let env = fake_env(fake_engine_inspecting(dir.path(), &json.to_string()));
+        let volume = serde_json::json!([{
+            "Name": "home", "Driver": "local",
+            "Options": {"type": "bind", "device": home.to_string_lossy()},
+        }]);
+        std::fs::write(dir.path().join("volume.json"), volume.to_string()).expect("write");
+        let facts = env.host_facts().await.expect("facts");
+        let HostFacts::Container(container) = &facts else {
+            panic!("container facts, got {facts:?}");
+        };
+        let sources: Vec<(&std::path::Path, bool)> = container
+            .mounts
+            .iter()
+            .map(|m| (m.source.as_path(), m.resolved))
+            .collect();
+        assert_eq!(
+            sources,
+            [
+                (project.as_path(), true),
+                (config.as_path(), true),
+                (home.as_path(), true)
+            ]
+        );
+        let local = LocalDirs {
+            home: Some(home.clone()),
+            config: Some(config.clone()),
+            ..LocalDirs::default()
+        };
+        let Assessment::Refused(PlacementError::GivesControl { findings, .. }) =
+            assess(&facts, &local, None)
+        else {
+            panic!("refused");
+        };
+        assert!(
+            findings.iter().any(|f| matches!(
+                f,
+                Finding::MountsGuruDir { source, dir: GuruDir::Config, .. } if *source == config
+            )),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| matches!(f, Finding::MountsRootOrHome { source, .. } if *source == home)),
+            "{findings:?}"
         );
     }
 

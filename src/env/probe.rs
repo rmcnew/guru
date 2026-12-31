@@ -113,18 +113,28 @@ impl Drop for ProbeFile {
 ///
 /// Returns an error if `dir` cannot be opened as the user's own directory or listed.
 pub(crate) fn remove_stale_probes(dir: &Path, older_than: Duration) -> io::Result<usize> {
-    let fd = open_own_dir(dir)?;
+    remove_stale_in(&open_own_dir(dir)?, older_than)
+}
+
+/// [`remove_stale_probes`] in the directory opened as `fd`: it is listed, inspected, and
+/// changed only through `fd`, never again by its path, which could lead elsewhere by then
+/// (review agent-protection L-1).
+fn remove_stale_in(fd: &OwnedFd, older_than: Duration) -> io::Result<usize> {
     let own = rustix::process::geteuid().as_raw();
     let now = SystemTime::now();
     let mut removed = 0;
-    for entry in std::fs::read_dir(dir)? {
+    for entry in rustix::fs::Dir::read_from(fd)? {
         let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str().filter(|n| n.starts_with(PROBE_PREFIX)) else {
+        let Some(name) = entry
+            .file_name()
+            .to_str()
+            .ok()
+            .filter(|n| n.starts_with(PROBE_PREFIX))
+        else {
             continue;
         };
         // Looked at inside the directory opened, without following a link.
-        let Ok(stat) = rustix::fs::statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW) else {
+        let Ok(stat) = rustix::fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) else {
             continue;
         };
         let modified = SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(
@@ -136,7 +146,7 @@ pub(crate) fn remove_stale_probes(dir: &Path, older_than: Duration) -> io::Resul
         if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
             && stat.st_uid == own
             && old
-            && rustix::fs::unlinkat(&fd, name, AtFlags::empty()).is_ok()
+            && rustix::fs::unlinkat(fd, name, AtFlags::empty()).is_ok()
         {
             removed += 1;
         }
@@ -224,5 +234,31 @@ mod tests {
         assert!(unrelated.exists());
         assert!(target.exists());
         assert!(link.symlink_metadata().is_ok());
+    }
+
+    #[test]
+    fn stale_probes_are_removed_from_the_directory_opened_even_if_its_path_moves() {
+        // Review agent-protection L-1: the directory was listed again by its path, which a
+        // link put there after it was opened could send elsewhere.
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let old = SystemTime::now() - Duration::from_secs(7200);
+        let make = |path: &Path| {
+            let file = std::fs::File::create(path).expect("create");
+            file.set_modified(old).expect("set the time");
+        };
+        let opened = dir.path().join("opened");
+        std::fs::create_dir(&opened).expect("mkdir");
+        make(&opened.join(".guru-probe-0123456789abcdef"));
+        let fd = open_own_dir(&opened).expect("opened");
+        // The path now leads to another directory, with a probe of another name.
+        let moved = dir.path().join("moved");
+        std::fs::rename(&opened, &moved).expect("rename");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).expect("mkdir");
+        make(&elsewhere.join(".guru-probe-fedcba9876543210"));
+        std::os::unix::fs::symlink(&elsewhere, &opened).expect("link");
+        assert_eq!(remove_stale_in(&fd, STALE_AFTER).expect("cleaned"), 1);
+        assert!(!moved.join(".guru-probe-0123456789abcdef").exists());
+        assert!(elsewhere.join(".guru-probe-fedcba9876543210").exists());
     }
 }

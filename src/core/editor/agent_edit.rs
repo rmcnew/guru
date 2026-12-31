@@ -13,9 +13,11 @@
 //!
 //! A file in a container's verified bind mount may also be open on this machine, under its
 //! local name (plan agent-protection §5.10): unsaved changes in that buffer count as the
-//! user's for writes and rejects, and when the user chooses to replace them, the buffer takes
-//! the saved text as one undo step and is marked as matching the file, so that the change
-//! raises no W12 question.
+//! user's for writes and rejects. The buffer takes each text an agent save writes there, as
+//! one undo step (once the user chooses to replace changes of theirs), is marked as matching
+//! the file once that save is done, so that the change raises no W11 or W12 question, and
+//! goes with the file when a rejected turn deletes it. Until then, or if the save fails, the
+//! text it took is the agent's.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -125,8 +127,8 @@ pub(super) struct EditState {
     /// M8 M-5).
     clean_starts: HashMap<SessionId, CleanStart>,
     /// Local buffers of files in a container's bind mount that took the text an agent save
-    /// writes there: each is marked as matching the file once that save is done, and its
-    /// file is not checked for changes until then.
+    /// writes there: each is marked as matching the file once the last save of that file is
+    /// done, and its file is not checked for changes until then.
     mirrors: Vec<Mirror>,
 }
 
@@ -138,12 +140,14 @@ impl EditState {
 }
 
 /// A local buffer that follows a save through a container's bind mount.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Mirror {
     /// The container's buffer, whose save writes the file.
     saving: BufferId,
     /// The local buffer of the same file.
     local: BufferId,
+    /// The text the local buffer took: while it still holds it, its changes are the agent's.
+    text: String,
 }
 
 /// The lines added and removed when `old` becomes `new`.
@@ -207,29 +211,66 @@ impl Editor {
         Some(Location::local(local))
     }
 
-    /// The local buffer of `location`, a file in a container's bind mount, if it has unsaved
-    /// changes, which are the user's: agents never write local buffers.
-    fn agent_changed_mirror(&self, location: &Location) -> Option<BufferId> {
+    /// The local buffer of `location`, a file in a container's bind mount, if it is read or
+    /// new.
+    fn agent_loaded_mirror(&self, location: &Location) -> Option<BufferId> {
         let mirror = self.agent_buffer_of(&self.agent_local_name(location)?)?;
-        let changed = self.buffers.get(mirror).is_some_and(|b| {
-            b.is_modified() && matches!(b.load_state(), LoadState::Loaded | LoadState::New)
-        });
+        let loaded = self
+            .buffers
+            .get(mirror)
+            .is_some_and(|b| matches!(b.load_state(), LoadState::Loaded | LoadState::New));
+        loaded.then_some(mirror)
+    }
+
+    /// The local buffer of `location`, a file in a container's bind mount, if it has unsaved
+    /// changes of the user's: agents never write local buffers, and the text an agent save
+    /// left in one is the agent's.
+    pub(super) fn agent_changed_mirror(&self, location: &Location) -> Option<BufferId> {
+        let mirror = self.agent_loaded_mirror(location)?;
+        let changed = self.buffers.get(mirror).is_some_and(|b| b.is_modified())
+            && !self.agents.edits.agent_changed.contains(&mirror);
         changed.then_some(mirror)
     }
 
     /// Puts `content`, which the save of `buffer` is about to write to `location`, into the
-    /// local buffer of the same file if it has unsaved changes the user chose to replace: as
-    /// one undo step, marked as matching the file once the save is done.
+    /// local buffer of the same file (review agent-protection M-1), as one undo step: the
+    /// user chose to replace unsaved changes there, if it had any. It is marked as matching
+    /// the file once the save is done; until then, its text is the agent's.
     fn agent_follow_mirror(&mut self, buffer: BufferId, location: &Location, content: &str) {
-        let Some(local) = self.agent_changed_mirror(location) else {
+        let Some(local) = self.agent_loaded_mirror(location) else {
             return;
         };
-        if self.set_buffer_content(local, content).is_ok() {
-            self.agents.edits.mirrors.push(Mirror {
-                saving: buffer,
-                local,
-            });
+        if self.set_buffer_content(local, content).is_err() {
+            return;
         }
+        let Some(buf) = self.buffers.get(local) else {
+            return;
+        };
+        let modified = buf.is_modified();
+        let text = buf
+            .location()
+            .and_then(|l| self.buffer_content(l))
+            .unwrap_or_else(|| content.to_string());
+        if modified {
+            self.agents.edits.agent_changed.insert(local);
+        } else {
+            self.agents.edits.agent_changed.remove(&local);
+        }
+        self.agents.edits.mirrors.push(Mirror {
+            saving: buffer,
+            local,
+            text,
+        });
+    }
+
+    /// Whether a save of `buffer` runs or waits in the agent queue.
+    fn agent_save_pending(&self, buffer: BufferId) -> bool {
+        self.agents
+            .edits
+            .saving
+            .as_ref()
+            .is_some_and(|s| s.buffer == buffer)
+            || self.agents.edits.saves.iter().any(|s| s.buffer == buffer)
     }
 
     /// Whether `buffer` is a local buffer waiting for an agent's save of its file: a change
@@ -240,6 +281,10 @@ impl Editor {
 
     /// The save of `saved` is done: the local buffers that took its text match the file now.
     fn agent_mirrors_saved(&mut self, saved: BufferId, result: &Result<(), String>) {
+        // Another save of the same buffer writes the file again: they wait for the last.
+        if self.agent_save_pending(saved) {
+            return;
+        }
         let (done, rest): (Vec<Mirror>, Vec<Mirror>) =
             std::mem::take(&mut self.agents.edits.mirrors)
                 .into_iter()
@@ -247,7 +292,19 @@ impl Editor {
         self.agents.edits.mirrors = rest;
         if result.is_err() {
             // Nothing was written: the buffer keeps the text as a change, with the user's
-            // own a step back in its history.
+            // own a step back in its history. It is the agent's while the buffer holds it
+            // (review agent-protection M-1); edits made since are the user's.
+            for mirror in done {
+                let unchanged = self
+                    .buffers
+                    .get(mirror.local)
+                    .and_then(|b| b.location())
+                    .and_then(|l| self.buffer_content(l))
+                    .is_some_and(|text| text == mirror.text);
+                if !unchanged && !self.agent_mirror_waits(mirror.local) {
+                    self.agents.edits.agent_changed.remove(&mirror.local);
+                }
+            }
             return;
         }
         let Some(saved_buf) = self.buffers.get(saved) else {
@@ -276,12 +333,30 @@ impl Editor {
             buf.set_file(file);
             buf.set_seen(None);
             // Only text that is the file's is marked saved: edits made while the save ran
-            // stay changes.
+            // stay changes, and they are the user's.
             if same {
                 buf.undo_tree_mut().mark_saved();
             }
             self.redraw = true;
+            if !self.agent_mirror_waits(mirror.local) {
+                self.agents.edits.agent_changed.remove(&mirror.local);
+            }
         }
+    }
+
+    /// Removes the local buffer of `location`, a file of a rejected turn that is deleted or
+    /// was never made, with the file's buffer in the container (review agent-protection
+    /// M-1).
+    fn agent_remove_mirror(&mut self, location: &Location) {
+        let Some(local) = self
+            .agent_local_name(location)
+            .and_then(|l| self.agent_buffer_of(&l))
+        else {
+            return;
+        };
+        self.remove_buffer(local, Removal::Delete, true);
+        self.agents.edits.agent_changed.remove(&local);
+        self.agents.edits.mirrors.retain(|m| m.local != local);
     }
 
     /// Carries out an agent's write that the user allowed: into the file's buffer, read first
@@ -958,9 +1033,10 @@ impl Editor {
                 .agent_buffer_of(location)
                 .filter(|&b| self.buffers.get(b).map(|b| b.load_state()) == Some(LoadState::New));
             if let Some(buffer) = unsaved {
-                // Its save failed: the file was never made, and only its buffer goes.
+                // Its save failed: the file was never made, and only its buffers go.
                 self.remove_buffer(buffer, Removal::Delete, true);
                 self.agents.edits.agent_changed.remove(&buffer);
+                self.agent_remove_mirror(location);
                 self.agent_forget_file(session, turn, location);
                 self.agent_note(
                     session,
@@ -1038,6 +1114,7 @@ impl Editor {
                     self.remove_buffer(buffer, Removal::Delete, true);
                     self.agents.edits.agent_changed.remove(&buffer);
                 }
+                self.agent_remove_mirror(&location);
                 self.agent_forget_file(session, turn, &location);
                 self.agent_note(
                     session,

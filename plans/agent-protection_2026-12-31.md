@@ -550,8 +550,12 @@ a second list, `declared`, made by `parse_inspect` before `verify_mounts` runs:
 - every `bind` mount, with its source, destination, and whether it is writable;
 - every `volume` mount, with its name. When facts are gathered, guru runs `volume inspect` on
   each named volume. A volume of the `local` driver whose options bind a host directory
-  (`o` contains `bind`, and `device` names the directory) counts as a bind mount of that
-  directory, because it is one.
+  (`bind` or `rbind` in `type`, as Podman writes it, or in `o`, as Docker does, and `device`
+  names the directory) counts as a bind mount of that directory, because it is one. So does
+  a `local` volume whose `device` is a disk or an image file of this machine. A `tmpfs`
+  volume, and one in the engine's own storage, do not count. A `local` volume of a network
+  share (`device` not a path here, or `addr=` in `o`) makes the check fail closed, because
+  the share may be served from this machine (code review H-3).
 
 For the host check, a missing `Mounts` key, or one that is neither an array nor `null`, is an
 error. So is a `bind` entry without a string `Source` and `Destination`. Both make the check
@@ -566,8 +570,9 @@ new facts and a new id.
 
 **Resolving paths on this machine (review H-3).** One function, `env::hostpath::resolve_near`,
 resolves every path the check compares: `LocalDirs`, the project folder, each mount's source,
-and each socket path. It canonicalizes the longest prefix that exists, then appends the rest
-of the components, normalized without touching the file system. Paths that do not exist yet,
+and each socket path. It resolves one component at a time, as the kernel does when it opens
+the path, replacing each symbolic link by where it leads, also when that does not exist yet
+(code review H-1), and appends components that do not exist as they are. Paths that do not exist yet,
 such as `~/.cache/guru` or an inactive `/var/run/docker.sock` where `/var/run` is a link, are
 then compared in the same form as mount sources, also on systems where `/home` is a link. A
 mount source that cannot be resolved (`EACCES`, a loop of links) keeps its normalized form, is
@@ -605,13 +610,13 @@ even when `XDG_RUNTIME_DIR` is unset.
 |---------|------|-------|
 | `MountsRootOrHome`: a source that is `/`, the home directory, or a directory that contains it | Refuse | Declared mounts, resolved |
 | `MountsGuruDir`: a source that overlaps one of guru's directories in either direction: configuration, state, runtime, cache, the private `run` directory, or the SSH control directory. One file inside them, such as `config.toml`, a trust record, or a control socket, counts | Refuse | The same |
-| `MountsHostControl`: a source that is, or contains, a host-control socket | Refuse (pending [Q5](#12-open-questions-and-later-work)) | The same |
+| `MountsHostControl`: a source that overlaps a host-control socket, or the directory `/run/user/{euid}/systemd` that holds the manager's sockets, in either direction (code review H-2) | Refuse (pending [Q5](#12-open-questions-and-later-work)) | The same |
 | `Privileged` | Ask (pending [Q3](#12-open-questions-and-later-work)) | `HostConfig.Privileged` |
 | `HostNamespace`: the host's process, network, or IPC namespace | Ask | `PidMode`, `NetworkMode`, `IpcMode` equal to `host`, or starting with `ns:` (a namespace path) |
 | `Unconfined`: relaxed confinement | Ask | `SecurityOpt` entries, split at the first `=` or `:`: `seccomp` `unconfined`, `apparmor` `unconfined`, `label` `disable`, `systempaths` `unconfined`, and any `unmask` |
 | `Devices`: host devices | Ask | `Devices` not empty |
 | `CapAdd`: added capabilities | Ask | `CapAdd` not empty |
-| `Credentials`: a source that overlaps `~/.ssh`, or is or contains `$SSH_AUTH_SOCK`, even inside the project | Ask | Declared mounts |
+| `Credentials`: a source that overlaps `~/.ssh` or `$SSH_AUTH_SOCK`, even inside the project | Ask | Declared mounts |
 | `Socket`: any mounted source that is a Unix socket and is not already refused, even inside the project | Ask | Declared mounts (`HostMount.socket`) |
 | `Unresolved`: a source guru could not resolve | Ask | Declared mounts |
 | `HostFiles`: any other host source outside the project folder | Ask | Declared mounts. Volumes count only as described above |
@@ -710,8 +715,13 @@ session's environment. P6 extends them across the mount (review M-2):
   project root.
 - **Writes.** Before an agent's write to `P`, guru maps `P` to `H`. If `H` has unsaved changes,
   guru asks the existing "which version to keep" question. When the user keeps the agent's
-  version, guru puts the agent's text into `H` as one undoable change and marks it as matching
-  the saved file, so the file watcher does not raise a second W12 question.
+  version, or `H` had no unsaved changes, guru puts the agent's text into `H` as one
+  undoable change and marks it as matching the saved file once the last save of `P` is
+  done, so the file watcher raises no W11 or W12 question. Until then, or if the save fails,
+  that text is the agent's (code review M-1).
+- **Commands and deletions.** When an agent's command ends, the local buffers of files in the
+  container's mounts are checked as well. Deleting a file that a rejected turn created
+  removes `H` too.
 - **Reject.** `agent_restore_file` also checks `H` for changes made after the turn, and asks
   the existing `Question::RestoreChanged` before it writes under them.
 - **Reads and attachments.** When an agent reads `P` and no buffer holds it, guru serves `H`'s
@@ -1240,3 +1250,4 @@ code before the plan was changed, and each held.
 | 2026-12-31 | First draft. |
 | 2026-12-31 | Renamed from `agent-protection.md` to follow the naming convention (Q8 settled). |
 | 2026-12-31 | Addressed the design review of the same day (§15). E7 now covers every shell-job boundary, before the terminal is released; the host check keeps every declared mount, resolves paths through links and missing components, checks guru's directories in both directions, validates the project folder, and refuses the session bus and user systemd; container commands name the inspected id and SSH control sockets carry a hardening tag (R16, D11, D12, E10); the host question has a full lifecycle, and acknowledgements are tied to the container's id; the probes cover the home directory, with distinct tokens, a timeout, an exclusive-file helper in `env`, and cleanup by age; P6 covers the keep and reject cases, mount points, reads, and attachments; the refusal explains a local working directory with a remote buffer; contracts follow the helper-first pattern; the layering check covers identifiers, with `AgentEnvs` moved to `env`; P5 checks the name first, gates its question, and calls `agent_new` directly; `inspect` dialects, one-line messages, and the trust in the configured programs are stated. Added R16, D11, D12, Q9, and §15. |
+| 2026-12-31 | Corrected after the code review of the built phases (`code_reviews/agent-protection.md`): paths resolve through dangling links, host-control directories and the SSH agent's socket are compared both ways, Podman's bind volumes and device volumes count and network-share volumes fail the check (§5.7), and local buffers follow every agent save across a mount (§5.10). The settled design is recorded in `designs/agent-protection_2026-12-31.md`. |

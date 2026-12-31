@@ -253,7 +253,9 @@ pub struct LocalDirs {
     pub control: Option<PathBuf>,
     /// `$SSH_AUTH_SOCK`.
     pub ssh_auth_sock: Option<PathBuf>,
-    /// Sockets that start processes on this machine or reach the container engine.
+    /// Sockets that start processes on this machine or reach the container engine, and
+    /// directories of such sockets (`/run/user/{euid}/systemd`): a mount of one, of a path
+    /// inside one, or of a directory that holds one gives control of this machine.
     pub host_control: Vec<PathBuf>,
 }
 
@@ -273,6 +275,27 @@ impl LocalDirs {
     }
 }
 
+/// What a mount that holds the home directory is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RootOrHome {
+    /// The root directory, `/`.
+    Root,
+    /// The home directory.
+    Home,
+    /// A directory between them that holds the home directory, such as `/home`.
+    AboveHome,
+}
+
+impl fmt::Display for RootOrHome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            RootOrHome::Root => "the root directory",
+            RootOrHome::Home => "your home directory",
+            RootOrHome::AboveHome => "a directory that holds your home directory",
+        })
+    }
+}
+
 /// One reason a container is refused or asked about.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Finding {
@@ -282,6 +305,8 @@ pub enum Finding {
         source: PathBuf,
         /// Where the container sees it.
         destination: EnvPath,
+        /// Which of them it is.
+        what: RootOrHome,
     },
     /// It mounts one of guru's directories, a directory that holds one, or a file in one.
     MountsGuruDir {
@@ -293,7 +318,7 @@ pub enum Finding {
         dir: GuruDir,
     },
     /// It mounts a socket that starts processes on this machine or reaches the container
-    /// engine, or a directory that holds one.
+    /// engine, a directory that holds one, or a path inside a directory of such sockets.
     MountsHostControl {
         /// The host path.
         source: PathBuf,
@@ -394,19 +419,13 @@ impl fmt::Display for Finding {
             Finding::MountsRootOrHome {
                 source,
                 destination,
-            } => {
-                let what = if source == Path::new("/") {
-                    "the root directory"
-                } else {
-                    "your home directory"
-                };
-                write!(
-                    f,
-                    "it mounts {} ({what}) at {}",
-                    shown(source),
-                    at(destination)
-                )
-            }
+                what,
+            } => write!(
+                f,
+                "it mounts {} ({what}) at {}",
+                shown(source),
+                at(destination)
+            ),
             Finding::MountsGuruDir {
                 source,
                 destination,
@@ -492,6 +511,9 @@ pub enum EngineProblem {
     Mounts,
     /// A named volume could not be inspected.
     Volume,
+    /// A named volume of the `local` driver mounts a network share, which may be served from
+    /// this machine: guru cannot tell whose files it holds.
+    VolumeShare,
 }
 
 impl fmt::Display for EngineProblem {
@@ -503,6 +525,9 @@ impl fmt::Display for EngineProblem {
             }
             EngineProblem::Mounts => "the engine's report of the container's mounts is unreadable",
             EngineProblem::Volume => "a volume of the container could not be inspected",
+            EngineProblem::VolumeShare => {
+                "a volume of the container mounts a network share, which guru cannot check"
+            }
         })
     }
 }
@@ -745,16 +770,21 @@ fn mount_findings(
     let source = &mount.source;
     let destination = &mount.destination;
     let mut refused = false;
-    let root_or_home = source == Path::new("/")
-        || local
-            .home
-            .as_deref()
-            .is_some_and(|home| home.starts_with(source));
-    if root_or_home {
+    let root_or_home = if source == Path::new("/") {
+        Some(RootOrHome::Root)
+    } else {
+        match local.home.as_deref() {
+            Some(home) if home == source => Some(RootOrHome::Home),
+            Some(home) if home.starts_with(source) => Some(RootOrHome::AboveHome),
+            _ => None,
+        }
+    };
+    if let Some(what) = root_or_home {
         // It holds guru's directories and the sockets too: this says all.
         out.push(Finding::MountsRootOrHome {
             source: source.clone(),
             destination: destination.clone(),
+            what,
         });
         return;
     }
@@ -768,10 +798,11 @@ fn mount_findings(
             refused = true;
         }
     }
+    // `/run/user/{euid}/systemd` is a directory: the manager's socket is inside it.
     if local
         .host_control
         .iter()
-        .any(|socket| socket.starts_with(source))
+        .any(|control| overlaps(source, control))
     {
         out.push(Finding::MountsHostControl {
             source: source.clone(),
@@ -791,7 +822,7 @@ fn mount_findings(
     let agent = local
         .ssh_auth_sock
         .as_deref()
-        .is_some_and(|sock| sock.starts_with(source));
+        .is_some_and(|sock| overlaps(source, sock));
     if keys || agent {
         out.push(Finding::Credentials {
             source: source.clone(),

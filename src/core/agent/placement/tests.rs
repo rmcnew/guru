@@ -339,13 +339,40 @@ fn a_container_the_cli_did_not_make_is_refused() {
 
 #[test]
 fn mounting_root_or_home_is_refused() {
-    for source in ["/", "/home", "/home/me"] {
+    for (source, what) in [
+        ("/", RootOrHome::Root),
+        ("/home", RootOrHome::AboveHome),
+        ("/home/me", RootOrHome::Home),
+    ] {
         let found = refused_findings(&assess_container(with_mount(source, "/host")));
         assert!(
-            matches!(found.as_slice(), [Finding::MountsRootOrHome { .. }, ..]),
+            matches!(
+                found.as_slice(),
+                [Finding::MountsRootOrHome { what: w, .. }, ..] if *w == what
+            ),
             "{source}: {found:?}"
         );
     }
+}
+
+#[test]
+fn a_directory_above_home_is_not_called_the_home_directory() {
+    // Review agent-protection L-2.
+    let shown = |source: &str| {
+        refused_findings(&assess_container(with_mount(source, "/host")))
+            .first()
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    };
+    assert_eq!(shown("/"), "it mounts / (the root directory) at /host");
+    assert_eq!(
+        shown("/home"),
+        "it mounts /home (a directory that holds your home directory) at /host"
+    );
+    assert_eq!(
+        shown("/home/me"),
+        "it mounts /home/me (your home directory) at /host"
+    );
 }
 
 #[test]
@@ -392,6 +419,10 @@ fn engine_sockets_the_session_bus_and_user_systemd_are_refused() {
         "/var/run/docker.sock",
         "/run/user/1000/bus",
         "/run/user/1000/systemd",
+        // Review agent-protection H-2: the manager's sockets are inside its directory.
+        "/run/user/1000/systemd/private",
+        "/run/user/1000/systemd/notify",
+        "/run/user/1000/systemd/user.control",
         "/run/user/1000/podman",
         "/var/run",
     ] {
@@ -638,6 +669,7 @@ fn ranks_follow_the_order_of_risk() {
         Finding::MountsRootOrHome {
             source: path("/"),
             destination: env_path("/"),
+            what: RootOrHome::Root,
         },
         Finding::Privileged,
         Finding::HostNamespace(Namespace::Pid),

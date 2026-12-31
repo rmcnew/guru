@@ -471,8 +471,8 @@ proptest! {
     }
 
     /// A container engine's `inspect` and `volume inspect` output (plan agent-protection
-    /// §5.7): never a panic, an accepted container always has a valid id, and a bind volume
-    /// always names an absolute directory.
+    /// §5.7): never a panic, an accepted container always has a valid id, and a volume that
+    /// counts as a mount always names an absolute path.
     #[test]
     fn fuzz_container_inspect(
         inspect in prop_oneof![bytes(100), damaged(INSPECT.to_vec(), 12)],

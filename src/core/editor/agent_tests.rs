@@ -12,7 +12,7 @@ use crate::core::agent::protocol::{
     AgentCommand, AgentEvent, AgentInfo, AuthMethod, PermissionKind, PermissionOption, Place,
     PromptBlock, Reply, RequestId, SessionId, SessionUpdate, StopReason, ToolCallPatch, ToolKind,
 };
-use crate::core::buffer::{BufferKind, FileMetadata, Fingerprint};
+use crate::core::buffer::{BufferId, BufferKind, FileMetadata, Fingerprint, LoadState};
 use crate::core::clock::ManualClock;
 use crate::core::editor::{EditorConfig, Mode};
 use crate::core::event::{
@@ -879,6 +879,10 @@ fn a_write_over_unsaved_changes_asks_which_to_keep() {
         write_request("/test/a.rs", Place::Inside, "agent\n"),
     );
     assert_eq!(choices(&editor), ["Yours", "Agent's"]);
+    // Taking the agent's is one undo step (review agent-protection L-2).
+    let message = prompt_message(&editor);
+    assert!(message.ends_with("(u brings yours back)?"), "{message}");
+    assert!(!message.contains("lost"), "{message}");
     let effects = keys(&mut editor, "<Esc>");
     assert!(matches!(
         replies(&effects).as_slice(),
@@ -2547,6 +2551,13 @@ fn edits_made_while_the_save_runs_stay_changes_of_the_local_buffer() {
         local_buffer(&editor).and_then(|b| b.file().fingerprint),
         Some(fingerprint(2))
     );
+    // Those edits are the user's: the agent's next write asks about them.
+    request(
+        &mut editor,
+        5,
+        write_request("/test/a.rs", Place::Inside, "again\n"),
+    );
+    assert_eq!(choices(&editor), ["Yours", "Agent's"]);
 }
 
 #[test]
@@ -2568,16 +2579,22 @@ fn a_failed_save_through_a_mount_leaves_the_local_buffer_changed() {
         local_buffer(&editor).and_then(|b| b.file().fingerprint),
         Some(fingerprint(1))
     );
+    // Review agent-protection M-1: the text the failed save left is the agent's, so its next
+    // write asks nothing, in either buffer.
+    let effects = request(
+        &mut editor,
+        5,
+        write_request("/test/a.rs", Place::Inside, "again\n"),
+    );
+    assert!(editor.prompt().is_none(), "{:?}", editor.prompt());
+    assert_eq!(local_text(&editor), "again");
+    assert_eq!(writes(&effects).len(), 1);
 }
 
-/// A turn wrote `/test/a.rs` while its local buffer had no unsaved changes; the save is
-/// done and the turn ended. Then the user changed the local buffer.
-fn rejecting_under_a_local_change() -> Editor {
-    let mut editor = editor_with(AgentOverride {
-        allow_writes: Some(true),
-        review: Some(ReviewPolicy::OnDemand),
-        ..AgentOverride::default()
-    });
+/// [`mirrored`], without the user's change: `a.rs` is open unchanged in the container (the
+/// top left window) and on this machine below it.
+fn clean_mirror(overrides: AgentOverride) -> Editor {
+    let mut editor = editor_with(overrides);
     connect_mounted(&mut editor);
     let effects = editor.open(vec![local_a()]);
     answer_loads_from(&mut editor, effects, &[(local_a(), "one\ntwo")]);
@@ -2585,6 +2602,182 @@ fn rejecting_under_a_local_change() -> Editor {
     let effects = editor.open(vec![located("/test/a.rs")]);
     answer_loads_from(&mut editor, effects, &[(located("/test/a.rs"), "one\ntwo")]);
     start_agent(&mut editor);
+    editor
+}
+
+fn writes_allowed() -> AgentOverride {
+    AgentOverride {
+        allow_writes: Some(true),
+        ..AgentOverride::default()
+    }
+}
+
+fn local_id(editor: &Editor) -> BufferId {
+    local_buffer(editor)
+        .map(|b| b.id())
+        .expect("the local buffer")
+}
+
+/// Tells the editor that the watcher saw the file of `buffer` change to `fingerprint`.
+fn file_changed(editor: &mut Editor, buffer: BufferId, fingerprint: Fingerprint) {
+    editor.handle(Event::Service(ServiceMessage::FileChanged {
+        buffer,
+        change: crate::core::event::ExternalChange::Changed(fingerprint),
+    }));
+}
+
+#[test]
+fn an_unchanged_local_buffer_takes_the_agent_s_write_and_raises_no_w11() {
+    // Review agent-protection M-1: it kept the old text, and the agent's own save then raised
+    // W11 in it.
+    let mut editor = clean_mirror(writes_allowed());
+    keys(&mut editor, ":set noautoread<CR>");
+    send_prompt(&mut editor, "go");
+    let effects = request(
+        &mut editor,
+        4,
+        write_request("/test/a.rs", Place::Inside, "agent\n"),
+    );
+    assert!(editor.prompt().is_none(), "{:?}", editor.prompt());
+    assert_eq!(local_text(&editor), "agent");
+    let local = local_id(&editor);
+    // Until the save is done, a change of the file is that save.
+    file_changed(&mut editor, local, fingerprint(7));
+    assert!(editor.prompt().is_none(), "{:?}", editor.prompt());
+    let requests = writes(&effects);
+    let [save] = requests.as_slice() else {
+        panic!("expected one write, got {requests:?}");
+    };
+    written(&mut editor, save);
+    assert!(!local_modified(&editor));
+    assert_eq!(
+        local_buffer(&editor).and_then(|b| b.file().fingerprint),
+        Some(fingerprint(2))
+    );
+    file_changed(&mut editor, local, fingerprint(2));
+    assert!(editor.prompt().is_none(), "{:?}", editor.prompt());
+    // A change of someone else's still raises W11.
+    file_changed(&mut editor, local, fingerprint(9));
+    assert!(
+        prompt_message(&editor).starts_with("W11:"),
+        "{:?}",
+        editor.prompt()
+    );
+}
+
+#[test]
+fn a_second_write_while_the_first_is_saved_asks_nothing_of_the_local_buffer() {
+    let mut editor = clean_mirror(writes_allowed());
+    send_prompt(&mut editor, "go");
+    let first = request(
+        &mut editor,
+        4,
+        write_request("/test/a.rs", Place::Inside, "first\n"),
+    );
+    request(
+        &mut editor,
+        5,
+        write_request("/test/a.rs", Place::Inside, "second\n"),
+    );
+    // The local buffer's change is the agent's first write.
+    assert!(editor.prompt().is_none(), "{:?}", editor.prompt());
+    assert_eq!(local_text(&editor), "second");
+    let requests = writes(&first);
+    let [save] = requests.as_slice() else {
+        panic!("expected one write, got {requests:?}");
+    };
+    let effects = written(&mut editor, save);
+    // The file holds the first text: the local buffer waits for the second save.
+    assert!(local_modified(&editor));
+    let local = local_id(&editor);
+    file_changed(&mut editor, local, fingerprint(7));
+    assert!(editor.prompt().is_none(), "{:?}", editor.prompt());
+    let requests = writes(&effects);
+    let [save] = requests.as_slice() else {
+        panic!("expected the second write, got {requests:?}");
+    };
+    written(&mut editor, save);
+    assert!(!local_modified(&editor));
+    assert_eq!(
+        local_buffer(&editor).and_then(|b| b.file().fingerprint),
+        Some(fingerprint(2))
+    );
+}
+
+#[test]
+fn reads_after_a_write_through_a_mount_get_the_agent_s_text_from_the_local_buffer() {
+    // Review agent-protection M-1: with the container's buffer gone, a read got the local
+    // buffer's old text.
+    let mut editor = clean_mirror(writes_allowed());
+    send_prompt(&mut editor, "go");
+    let effects = request(
+        &mut editor,
+        4,
+        write_request("/test/a.rs", Place::Inside, "agent\n"),
+    );
+    let requests = writes(&effects);
+    written(&mut editor, requests.first().expect("a write"));
+    keys(&mut editor, "<C-w>t:bwipeout<CR><C-w>b");
+    assert!(
+        editor
+            .buffers()
+            .all(|b| b.location() != Some(&located("/test/a.rs")))
+    );
+    let effects = request(&mut editor, 6, read_request("/test/a.rs"));
+    assert_eq!(
+        replies(&effects),
+        [(RequestId::Number(6), Reply::Content("agent\n".into()))]
+    );
+}
+
+#[test]
+fn a_command_that_ends_checks_local_buffers_in_the_container_s_mount() {
+    // Review agent-protection M-1: only the container's buffers were checked.
+    let mut editor = editor_with(AgentOverride::default());
+    connect_mounted(&mut editor);
+    let notes = Location::local(path("/home/me/notes.md"));
+    let effects = editor.open(vec![local_a()]);
+    answer_loads_from(&mut editor, effects, &[(local_a(), "one\ntwo")]);
+    keys(&mut editor, ":split<CR>");
+    let effects = editor.open(vec![notes.clone()]);
+    answer_loads_from(&mut editor, effects, &[(notes.clone(), "notes")]);
+    start_agent(&mut editor);
+    send_prompt(&mut editor, "go");
+    send(
+        &mut editor,
+        AgentEvent::TerminalStarted {
+            session: S,
+            terminal: "term-1".into(),
+            command: "cargo fmt".into(),
+        },
+    );
+    let effects = send(
+        &mut editor,
+        AgentEvent::TerminalExited {
+            session: S,
+            terminal: "term-1".into(),
+            status: "exited with code 0".into(),
+            truncated: false,
+        },
+    );
+    let checked: Vec<&Location> = effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::CheckFile { location, .. } => Some(location),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(checked, [&local_a()]);
+}
+
+/// A turn wrote `/test/a.rs` while its local buffer had no unsaved changes; the save is
+/// done and the turn ended. Then the user changed the local buffer.
+fn rejecting_under_a_local_change() -> Editor {
+    let mut editor = clean_mirror(AgentOverride {
+        allow_writes: Some(true),
+        review: Some(ReviewPolicy::OnDemand),
+        ..AgentOverride::default()
+    });
     send_prompt(&mut editor, "go");
     let effects = request(
         &mut editor,
@@ -2598,8 +2791,11 @@ fn rejecting_under_a_local_change() -> Editor {
     let requests = writes(&effects);
     written(&mut editor, requests.first().expect("a write"));
     end_turn(&mut editor, 1);
+    // The local buffer took the write, and matches the file.
+    assert_eq!(local_text(&editor), "ONE");
+    assert!(!local_modified(&editor));
     keys(&mut editor, "<C-w>t<C-w>jx<C-w>b");
-    assert_eq!(local_text(&editor), "ne\ntwo");
+    assert_eq!(local_text(&editor), "NE");
     editor
 }
 
@@ -2611,7 +2807,7 @@ fn reject_asks_when_the_local_buffer_changed_after_the_turn() {
     assert_eq!(choices(&editor), ["Keep it", "Restore"]);
     keys(&mut editor, "k");
     assert_eq!(buffer_text(&editor, "/test/a.rs"), "ONE");
-    assert_eq!(local_text(&editor), "ne\ntwo");
+    assert_eq!(local_text(&editor), "NE");
     assert!(transcript(&editor).contains("kept /test/a.rs as it is"));
 }
 
@@ -2629,6 +2825,125 @@ fn restoring_under_a_local_change_puts_the_old_text_in_both_buffers() {
     written(&mut editor, save);
     assert!(!local_modified(&editor));
     assert!(transcript(&editor).contains("restored /test/a.rs"));
+}
+
+/// `new.rs` of the project, as this machine names it.
+fn local_new() -> Location {
+    Location::local(path("/home/me/app/new.rs"))
+}
+
+/// A turn that may write, reviewed on demand, after it wrote `/test/new.rs`, which did not
+/// exist, while `new.rs` was open on this machine; the write's save is in `effects`.
+fn creating_with_a_local_buffer() -> (Editor, Vec<Effect>) {
+    let mut editor = editor_with(AgentOverride {
+        allow_writes: Some(true),
+        review: Some(ReviewPolicy::OnDemand),
+        ..AgentOverride::default()
+    });
+    connect_mounted(&mut editor);
+    let effects = editor.open(vec![local_new()]);
+    answer_loads_from(&mut editor, effects, &[]);
+    start_agent(&mut editor);
+    send_prompt(&mut editor, "go");
+    let effects = request(
+        &mut editor,
+        4,
+        write_request("/test/new.rs", Place::Inside, "x\n"),
+    );
+    let effects = answer_loads_from(&mut editor, effects, &[]);
+    assert_eq!(buffer_text(&editor, "/test/new.rs"), "x");
+    assert_eq!(
+        editor
+            .buffers()
+            .find(|b| b.location() == Some(&local_new()))
+            .map(|b| b.text().contents()),
+        Some("x".to_string())
+    );
+    (editor, effects)
+}
+
+/// Whether a buffer of `location` is listed or holds text: removing one as `:bdelete` does
+/// leaves neither.
+fn has_buffer(editor: &Editor, location: &Location) -> bool {
+    editor.buffers().any(|b| {
+        b.location() == Some(location)
+            && (b.is_listed() || matches!(b.load_state(), LoadState::Loaded | LoadState::New))
+    })
+}
+
+#[test]
+fn deleting_a_created_file_takes_its_local_buffer_too() {
+    // Review agent-protection M-1: the local buffer of the deleted file stayed.
+    let (mut editor, effects) = creating_with_a_local_buffer();
+    let requests = writes(&effects);
+    written(&mut editor, requests.first().expect("a write"));
+    end_turn(&mut editor, 1);
+    let effects = keys(&mut editor, ":Agent reject<CR>");
+    let operation = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::TreeOperation(op) => Some(op.clone()),
+            _ => None,
+        })
+        .expect("a deletion");
+    assert!(has_buffer(&editor, &local_new()));
+    editor.handle(Event::Service(ServiceMessage::TreeOperationDone {
+        operation,
+        result: Ok(()),
+    }));
+    assert!(transcript(&editor).contains("deleted /test/new.rs, which turn 1 created"));
+    assert!(!has_buffer(&editor, &located("/test/new.rs")));
+    assert!(!has_buffer(&editor, &local_new()));
+}
+
+#[test]
+fn dropping_a_created_file_that_was_never_saved_takes_its_local_buffer_too() {
+    let (mut editor, effects) = creating_with_a_local_buffer();
+    let requests = writes(&effects);
+    failed(&mut editor, requests.first().expect("a write"));
+    end_turn(&mut editor, 1);
+    // The local buffer's text is the agent's: nothing is asked.
+    let effects = keys(&mut editor, ":Agent reject<CR>");
+    assert!(editor.prompt().is_none(), "{:?}", editor.prompt());
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::TreeOperation(_)))
+    );
+    assert!(transcript(&editor).contains("dropped /test/new.rs, which turn 1 did not save"));
+    assert!(!has_buffer(&editor, &located("/test/new.rs")));
+    assert!(!has_buffer(&editor, &local_new()));
+}
+
+#[test]
+fn a_write_asks_once_naming_both_buffers_when_both_have_changes() {
+    // Review agent-protection L-2: the local buffer went unmentioned.
+    let mut editor = mirrored();
+    keys(&mut editor, "<C-w>tx<C-w>b");
+    assert_eq!(buffer_text(&editor, "/test/a.rs"), "ne\ntwo");
+    send_prompt(&mut editor, "go");
+    keys(&mut editor, "i");
+    request(
+        &mut editor,
+        4,
+        write_request("/test/a.rs", Place::Inside, "agent\n"),
+    );
+    assert_eq!(choices(&editor), ["Yours", "Agent's"]);
+    let message = prompt_message(&editor);
+    assert!(
+        message.contains(
+            "which has unsaved changes of yours in its buffer and in /home/me/app/a.rs on this \
+             machine"
+        ),
+        "{message}"
+    );
+    assert!(
+        message.ends_with("(u in each buffer brings yours back)?"),
+        "{message}"
+    );
+    keys(&mut editor, "a");
+    assert_eq!(buffer_text(&editor, "/test/a.rs"), "agent");
+    assert_eq!(local_text(&editor), "agent");
 }
 
 /// An editor whose only file buffer is `file` on this machine, read as `text` and changed

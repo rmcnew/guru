@@ -116,7 +116,10 @@ one whose check could not run.
 which carries its `devcontainer.local_folder` or `devcontainer.config_file` label. The project
 folder is the folder that label names, when the container mounts exactly that folder. guru
 reads the container's settings and every mount from the engine, and compares each mount's
-source with this machine's paths, through symbolic links.
+source with this machine's paths, through symbolic links, also links to paths that do not
+exist yet. A named volume that binds a directory of this machine, or mounts a disk or an
+image file of it, counts as a mount of that path; one of a network share makes the check fail,
+since the share may be served from this machine.
 
 A container that gives the agent control of this machine is refused, and the transcript lists
 why, one line each:
@@ -124,9 +127,9 @@ why, one line each:
 - it mounts `/`, your home directory, or a directory that holds it;
 - it mounts any part of guru's configuration, state, data, cache, or runtime directories, even
   one file, or a directory that holds one;
-- it mounts a socket that starts programs here: a container engine's (Podman, Docker,
-  containerd, also those `DOCKER_HOST` and `CONTAINER_HOST` name), your D-Bus session bus, or
-  your systemd.
+- it mounts a socket that starts programs here, or a directory that holds one or is inside
+  one: a container engine's (Podman, Docker, containerd, also those `DOCKER_HOST` and
+  `CONTAINER_HOST` name), your D-Bus session bus, or your systemd's.
 
 A container whose settings weaken its isolation without handing over control runs an agent
 only once you say so: privileged mode, the host's processes, network, or IPC namespace, added
@@ -165,12 +168,15 @@ account of their own on the host, which holds only what they need.
 ([remote-container](#)) can be open twice: in the container, where the agent writes it, and on
 this machine, under its local name. Unsaved changes in the local buffer count as yours: a
 prompt waits for them ([agent-clean-start](#)), an agent's write to the file asks which version to
-keep, and rejecting a turn asks before it restores the file. When you take the agent's
-version, or restore, the local buffer gets the same text as one change, which `u` takes back,
-and once the file is written the buffer matches it, with no question about a change made by
-others. An agent that reads the file gets the local buffer's text when no buffer in the
-container holds it. `:Agent add` in the local buffer attaches the file under its container
-path; a file the agent cannot reach goes with its text and its name.
+keep, and rejecting a turn asks before it restores the file. Each text the agent writes, or a
+reject restores, goes into the local buffer too, as one change that `u` takes back (over
+changes of yours, only once you choose the agent's version), and once the file is written the
+buffer matches it, with no question about a change made by others. Until then, or if the save
+fails, that text is the agent's, not yours. When an agent's command ends, guru checks these
+local buffers too, and a file a rejected turn deletes takes its local buffer with it. An agent
+that reads the file gets the local buffer's text when no buffer in the container holds it.
+`:Agent add` in the local buffer attaches the file under its container path; a file the agent
+cannot reach goes with its text and its name.
 
 ## The transcript and the prompt {#agent-pane}
 
@@ -264,7 +270,8 @@ prompt (`(S)ave and send`) are formatted as `:w` formats them.
 {#agent-commands} Commands run in the agent's environment, in the project root unless the
 agent names another directory, without a shell. Their output shows in the transcript as it
 comes; guru keeps the last `output_limit_mib` of it. When a command ends, guru checks the
-project's buffers for changes it made to their files, as [:checktime](#) does.
+project's buffers for changes it made to their files, as [:checktime](#) does, and the buffers
+on this machine of files in a container's bind mounts ([agent-host-check](#)).
 
 {#agent-sign-in} An agent that needs you to sign in says how: `[L]ater, 1 …, 2 …`. A method
 that runs in the terminal hands the terminal to the agent's program until it ends, then the
@@ -293,7 +300,8 @@ turn's.
 #### `:Agent reject [{turn}]` {#:Agent-reject}
 
 Puts each file the turn changed back as it was before the turn, as one undo step, and saves
-it; a file the turn created is deleted, with its buffer, and the directories made for it stay.
+it; a file the turn created is deleted, with its buffers, also the one on this machine, and the
+directories made for it stay.
 A new file the turn could not save is only dropped. If a file changed after the agent wrote
 it, or its buffer on this machine has unsaved changes ([agent-host-check](#)), guru asks
 first: `[K]eep it, (R)estore`. A file that cannot be restored keeps its content

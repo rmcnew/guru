@@ -996,33 +996,36 @@ impl Editor {
     }
 
     /// Checks the loaded buffers of a session's environment for changes a command made
-    /// (`:checktime`, design §16.3).
+    /// (`:checktime`, design §16.3), and the buffers on this machine of files in its
+    /// container's bind mounts (review agent-protection M-1).
     fn agent_checktime(&mut self, id: SessionId) {
         let Some(env) = self.agents.session(id).map(|s| s.env.as_env_id().clone()) else {
             return;
         };
-        let buffers: Vec<BufferId> = self.buffers.keys().collect();
-        for buffer in buffers {
-            let Some(buf) = self.buffers.get(buffer) else {
-                continue;
-            };
-            let Some(location) = buf.location().filter(|l| l.env == env) else {
-                continue;
-            };
-            if buf.load_state() != LoadState::Loaded
-                || self.is_writing(buffer)
-                || self.reloading.contains(&buffer)
-            {
-                continue;
-            }
-            if let Some(expected) = buf.seen_fingerprint() {
-                self.effects.push(Effect::CheckFile {
+        let info = self.env_info(&env);
+        let reached = |location: &Location| {
+            location.env == env
+                || (location.env.is_local()
+                    && info.is_some_and(|info| info.container_path(&location.path).is_some()))
+        };
+        let checks: Vec<Effect> = self
+            .buffers
+            .iter()
+            .filter(|&(buffer, buf)| {
+                buf.load_state() == LoadState::Loaded
+                    && !self.is_writing(buffer)
+                    && !self.reloading.contains(&buffer)
+            })
+            .filter_map(|(buffer, buf)| {
+                let location = buf.location().filter(|l| reached(l))?;
+                Some(Effect::CheckFile {
                     buffer,
                     location: location.clone(),
-                    expected,
-                });
-            }
-        }
+                    expected: buf.seen_fingerprint()?,
+                })
+            })
+            .collect();
+        self.effects.extend(checks);
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1321,17 +1324,25 @@ impl Editor {
                         && !self.agents.edits.is_agents(b)
                 });
                 let local = self
-                    .agent_local_name(&location)
-                    .filter(|l| !theirs && self.agent_buffer_of(l).is_some());
-                let message = match local {
-                    Some(local) => format!(
+                    .agent_changed_mirror(&location)
+                    .and_then(|b| self.buffers.get(b))
+                    .and_then(|b| b.location());
+                // Taking the agent's is one undo step in each buffer (review agent-protection
+                // L-2).
+                let message = match (theirs, local) {
+                    (false, Some(local)) => format!(
                         "{who} wrote {path}, which is open on this machine as {local}, with \
                          unsaved changes of yours.\nKeep yours (the agent's write fails), or \
                          take the agent's (u in that buffer brings yours back)?"
                     ),
-                    None => format!(
+                    (true, Some(local)) => format!(
+                        "{who} wrote {path}, which has unsaved changes of yours in its buffer \
+                         and in {local} on this machine.\nKeep yours (the agent's write fails), \
+                         or take the agent's (u in each buffer brings yours back)?"
+                    ),
+                    (_, None) => format!(
                         "{who} wrote {path}, which has unsaved changes of yours.\nKeep yours \
-                         (the agent's write fails), or take the agent's (your changes are lost)?"
+                         (the agent's write fails), or take the agent's (u brings yours back)?"
                     ),
                 };
                 (message, vec![choice("Yours"), choice("Agent's")])
