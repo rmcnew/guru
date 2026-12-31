@@ -2,9 +2,10 @@
 //! `[agents.<name>]` tables.
 //!
 //! Presets only name commands; guru installs nothing. An agent runs in the environment of the
-//! project it works on (design D24), so its program, and its credentials, must be there
+//! project it works on (design D24), which is a container or an SSH host and never the local
+//! machine (`core::agent::placement`), so its program, and its credentials, must be there
 //! (design Q2): nothing from guru's own environment is passed on to it but the variables its
-//! `environment` table names.
+//! `environment` table names. No key chooses where an agent runs.
 
 use std::fmt;
 use std::sync::Arc;
@@ -189,11 +190,11 @@ pub const DEFAULT_AGENT: &str = "claude";
 fn presets() -> Vec<AgentConfig> {
     vec![
         AgentConfig::new("antigravity", "agy", &["acp"]).with_hint(
-            "install the Antigravity CLI (`agy`) where the project is, and sign in with it \
-             once",
+            "install the Antigravity CLI (`agy`) in the devcontainer or on the SSH host, and \
+             sign in with it once",
         ),
         AgentConfig::new("claude", "claude-agent-acp", &[]).with_hint(
-            "install it where the project is with `npm install -g \
+            "install it in the devcontainer or on the SSH host with `npm install -g \
              @agentclientprotocol/claude-agent-acp` (Node.js 22 or newer)",
         ),
     ]

@@ -70,6 +70,7 @@ async fn the_local_environment_conforms() -> Result<(), Box<dyn Error>> {
     std::fs::create_dir(&writes)?;
     conformance::check_writes(&env, &EnvPath::from_local(&writes)?, &LocalFixtures).await?;
     conformance::check_processes(&env).await?;
+    conformance::check_host_facts(&env).await?;
     Ok(())
 }
 
@@ -97,6 +98,22 @@ async fn the_memory_environment_conforms() -> Result<(), Box<dyn Error>> {
     env.create_dir(&writes).await?;
     conformance::check_writes(&env, &writes, &MemoryFixtures(mem)).await?;
     conformance::check_processes(&env).await?;
+    conformance::check_host_facts(&env).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_environments_report_facts_of_their_own_kind() -> Result<(), Box<dyn Error>> {
+    for id in [guru::testing::TEST_AGENT_ENV, "ssh://build-01"] {
+        let id: guru::env::EnvId = id.parse()?;
+        let mem = MemoryEnv::with_id(id.clone());
+        let env = EnvHandle::new(Arc::new(mem.clone()));
+        // Without facts the check fails, as it must.
+        conformance::check_host_facts(&env).await?;
+        mem.set_host_facts(guru::testing::safe_host_facts(&id).ok_or("facts")?);
+        conformance::check_host_facts(&env).await?;
+        assert!(env.agent_host_facts(&Default::default()).await.is_ok());
+    }
     Ok(())
 }
 

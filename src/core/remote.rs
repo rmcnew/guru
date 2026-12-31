@@ -12,6 +12,8 @@ use std::fmt;
 
 use zeroize::Zeroizing;
 
+use contracts::*;
+
 use crate::core::location::{EnvId, EnvPath};
 
 /// What a connected environment reports about itself.
@@ -22,6 +24,133 @@ pub struct EnvInfo {
     /// The default directory, for a location name without a path (`ssh://host`): the home
     /// directory on SSH hosts, the working directory in containers.
     pub workdir: Option<EnvPath>,
+    /// A container's verified bind mounts: directories of this machine that the container
+    /// sees, so that a file open on both sides is one file (plan agent-protection §5.10).
+    /// Empty for SSH hosts, and for containers whose mounts guru could not verify, whose
+    /// sources may not be this machine's paths.
+    pub mounts: Vec<MountMap>,
+    /// Every point in the container that something is mounted on, verified or not.
+    pub mount_points: Vec<EnvPath>,
+}
+
+/// A verified bind mount: a directory of this machine, and where a container sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountMap {
+    /// The directory on this machine.
+    pub local: EnvPath,
+    /// The directory in the container.
+    pub container: EnvPath,
+}
+
+impl EnvInfo {
+    /// The path on this machine of `path`, a path in the container: through the longest
+    /// verified mount that covers it, unless something else is mounted further down over it
+    /// (a file or directory mounted on its own over part of the project), which hides the
+    /// mounted directory's own file there.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use guru::core::location::EnvPath;
+    /// use guru::core::remote::{EnvInfo, MountMap};
+    ///
+    /// let info = EnvInfo {
+    ///     mounts: vec![MountMap {
+    ///         local: EnvPath::new("/home/me/src/app")?,
+    ///         container: EnvPath::new("/workspaces/app")?,
+    ///     }],
+    ///     mount_points: vec![EnvPath::new("/workspaces/app")?, EnvPath::new("/workspaces/app/.env")?],
+    ///     ..EnvInfo::default()
+    /// };
+    /// let lib = EnvPath::new("/workspaces/app/src/lib.rs")?;
+    /// assert_eq!(info.local_path(&lib), Some(EnvPath::new("/home/me/src/app/src/lib.rs")?));
+    /// assert_eq!(info.local_path(&EnvPath::new("/workspaces/app/.env")?), None);
+    /// assert_eq!(info.local_path(&EnvPath::new("/etc/hosts")?), None);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn local_path(&self, path: &EnvPath) -> Option<EnvPath> {
+        let (mount, rest) = self
+            .mounts
+            .iter()
+            .filter_map(|m| Some((m, below(path.as_bytes(), m.container.as_bytes())?)))
+            .max_by_key(|(m, _)| depth(m.container.as_bytes()))?;
+        let mounted_at = depth(mount.container.as_bytes());
+        let hidden = self.mount_points.iter().any(|point| {
+            depth(point.as_bytes()) > mounted_at
+                && below(path.as_bytes(), point.as_bytes()).is_some()
+        });
+        if hidden {
+            return None;
+        }
+        moved(&mount.local, rest)
+    }
+
+    /// The path in the container of `local`, a path on this machine: the one that
+    /// [`EnvInfo::local_path`] maps back to `local`, through the longest mount of `local`'s
+    /// directories.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use guru::core::location::EnvPath;
+    /// use guru::core::remote::{EnvInfo, MountMap};
+    ///
+    /// let info = EnvInfo {
+    ///     mounts: vec![MountMap {
+    ///         local: EnvPath::new("/home/me/src/app")?,
+    ///         container: EnvPath::new("/workspaces/app")?,
+    ///     }],
+    ///     mount_points: vec![EnvPath::new("/workspaces/app")?],
+    ///     ..EnvInfo::default()
+    /// };
+    /// let lib = EnvPath::new("/home/me/src/app/src/lib.rs")?;
+    /// assert_eq!(info.container_path(&lib), Some(EnvPath::new("/workspaces/app/src/lib.rs")?));
+    /// assert_eq!(info.container_path(&EnvPath::new("/home/me/notes.md")?), None);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    #[ensures(
+        ret.as_ref().is_none_or(|path| self.local_path(path).as_ref() == Some(local)),
+        "a container path maps back to the same local path"
+    )]
+    pub fn container_path(&self, local: &EnvPath) -> Option<EnvPath> {
+        self.mounts
+            .iter()
+            .filter_map(|m| {
+                let rest = below(local.as_bytes(), m.local.as_bytes())?;
+                let path = moved(&m.container, rest)?;
+                (self.local_path(&path).as_ref() == Some(local)).then_some((m, path))
+            })
+            .max_by_key(|(m, _)| depth(m.local.as_bytes()))
+            .map(|(_, path)| path)
+    }
+}
+
+/// What follows `dir` in `path`, if `path` is `dir` or inside it: nothing, or text that
+/// starts with `/`.
+fn below<'a>(path: &'a [u8], dir: &[u8]) -> Option<&'a [u8]> {
+    let dir = dir.strip_suffix(b"/").unwrap_or(dir);
+    let rest = path.strip_prefix(dir)?;
+    (rest.is_empty() || rest.starts_with(b"/")).then_some(rest)
+}
+
+/// How deep a directory is, by the length of its name without a final `/`.
+fn depth(dir: &[u8]) -> usize {
+    dir.strip_suffix(b"/").unwrap_or(dir).len()
+}
+
+/// `rest`, what followed one directory, put under `to`.
+fn moved(to: &EnvPath, rest: &[u8]) -> Option<EnvPath> {
+    if rest.is_empty() {
+        Some(to.clone())
+    } else {
+        to.join(rest).ok()
+    }
 }
 
 /// The state of a remote environment's connection.
@@ -260,6 +389,114 @@ fn config_words(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at(path: &str) -> EnvPath {
+        EnvPath::new(path).expect("absolute")
+    }
+
+    fn mapped(mounts: &[(&str, &str)], others: &[&str]) -> EnvInfo {
+        EnvInfo {
+            mounts: mounts
+                .iter()
+                .map(|(local, container)| MountMap {
+                    local: at(local),
+                    container: at(container),
+                })
+                .collect(),
+            mount_points: mounts
+                .iter()
+                .map(|(_, container)| at(container))
+                .chain(others.iter().map(|p| at(p)))
+                .collect(),
+            ..EnvInfo::default()
+        }
+    }
+
+    #[test]
+    fn container_paths_map_through_the_longest_verified_mount() {
+        let info = mapped(
+            &[
+                ("/home/me/src/app", "/workspaces/app/"),
+                ("/srv/data", "/workspaces/app/data"),
+            ],
+            &[],
+        );
+        let local = |p: &str| info.local_path(&at(p)).map(|p| p.to_string());
+        assert_eq!(
+            local("/workspaces/app").as_deref(),
+            Some("/home/me/src/app")
+        );
+        assert_eq!(
+            local("/workspaces/app/src/lib.rs").as_deref(),
+            Some("/home/me/src/app/src/lib.rs")
+        );
+        assert_eq!(
+            local("/workspaces/app/data/x.csv").as_deref(),
+            Some("/srv/data/x.csv")
+        );
+        // A name that starts the same is another directory.
+        assert_eq!(local("/workspaces/app2/lib.rs"), None);
+        assert_eq!(local("/workspaces"), None);
+        assert_eq!(
+            EnvInfo::default().local_path(&at("/workspaces/app/a")),
+            None
+        );
+    }
+
+    #[test]
+    fn something_mounted_further_down_hides_the_mounted_directory_s_file() {
+        let info = mapped(
+            &[("/home/me/src/app", "/workspaces/app")],
+            &["/workspaces/app/.env", "/workspaces/app/secrets"],
+        );
+        assert_eq!(info.local_path(&at("/workspaces/app/.env")), None);
+        assert_eq!(info.local_path(&at("/workspaces/app/secrets/key")), None);
+        assert_eq!(
+            info.local_path(&at("/workspaces/app/.envrc")),
+            Some(at("/home/me/src/app/.envrc"))
+        );
+        // And the other way round: the local file there is not the container's.
+        assert_eq!(info.container_path(&at("/home/me/src/app/.env")), None);
+        assert_eq!(
+            info.container_path(&at("/home/me/src/app/secrets/key")),
+            None
+        );
+    }
+
+    #[test]
+    fn local_paths_map_to_the_container_path_that_maps_back() {
+        let info = mapped(
+            &[
+                ("/home/me/src/app", "/workspaces/app"),
+                ("/home/me/src/app/docs", "/docs"),
+                ("/home/me/src", "/src"),
+            ],
+            &["/src/app/target"],
+        );
+        let container = |p: &str| info.container_path(&at(p)).map(|p| p.to_string());
+        // The longest mount of the local directories wins.
+        assert_eq!(
+            container("/home/me/src/app/docs/a.md").as_deref(),
+            Some("/docs/a.md")
+        );
+        assert_eq!(
+            container("/home/me/src/app/lib.rs").as_deref(),
+            Some("/workspaces/app/lib.rs")
+        );
+        assert_eq!(
+            container("/home/me/src/other/x").as_deref(),
+            Some("/src/other/x")
+        );
+        assert_eq!(container("/home/me/notes.md"), None);
+        for path in [
+            "/home/me/src/app/docs/a.md",
+            "/home/me/src/app/lib.rs",
+            "/home/me/src/x",
+        ] {
+            let inside = info.container_path(&at(path)).expect("mapped");
+            assert_eq!(info.local_path(&inside), Some(at(path)), "{path}");
+        }
+    }
 
     #[test]
     fn host_lines_are_read_with_any_case_and_equals_signs() {

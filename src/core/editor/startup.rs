@@ -190,6 +190,7 @@ mod tests {
         let info = EnvInfo {
             home: Some(path("/home/b")),
             workdir: Some(path("/srv")),
+            ..EnvInfo::default()
         };
         status(editor, env, EnvState::Connected(info))
     }

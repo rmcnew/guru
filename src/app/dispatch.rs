@@ -27,7 +27,7 @@ use crate::clipboard::ClipboardRequest;
 use crate::core::buffer::BufferId;
 use crate::core::event::{
     Effect, Event, ExitStatus, JournalBatch, LoadFailure, LoadFailureKind, ServiceMessage,
-    ServiceName, ShellMode, TimerId, UndoLoad, UndoRead, WriteFailure,
+    ServiceName, ShellMode, TimerId, UndoLoad, UndoRead, WriteFailure, check_shell_job,
 };
 use crate::core::location::Location;
 use crate::core::picker::PickerResults;
@@ -128,6 +128,7 @@ fn agent_busy(
             Some(AgentEvent::StartFailed {
                 session,
                 error: BUSY.into(),
+                details: Vec::new(),
             })
         }
         AgentCommand::Prompt { session, turn, .. } => Some(AgentEvent::TurnEnded {
@@ -974,6 +975,14 @@ impl Dispatcher {
                 None
             }
             Effect::RunShell(job) => {
+                // An agent's sign-in runs only where the agent runs (plan agent-protection E7).
+                if let Err(error) = check_shell_job(&job) {
+                    feedback.push(Event::Service(ServiceMessage::ShellDone {
+                        id: job.id,
+                        result: Err(error),
+                    }));
+                    return None;
+                }
                 match (&mut self.jobs, &job.mode) {
                     (Some(jobs), ShellMode::Captured { .. }) => jobs.start(*job),
                     _ => feedback.push(Event::Service(ServiceMessage::ShellDone {
@@ -1183,6 +1192,36 @@ impl Dispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An agent's sign-in that would run on the local machine: a bug in the core.
+    fn local_sign_in() -> crate::core::event::ShellJob {
+        let id: crate::core::location::EnvId = "ssh://build-01".parse().expect("an id");
+        let host = crate::core::agent::placement::AgentHost::try_from(id).expect("a host");
+        crate::core::event::ShellJob {
+            id: 7,
+            env: crate::core::location::EnvId::Local,
+            cwd: None,
+            shell: "sh".to_string(),
+            command: Some("exit 3".to_string()),
+            mode: ShellMode::Terminal { prompt: false },
+            environment: Vec::new(),
+            origin: crate::core::event::ShellOrigin::AgentSignIn(host),
+        }
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "contracts are checked only with debug assertions"
+    )]
+    #[should_panic(expected = "an agent's sign-in runs only where the agent runs")]
+    async fn the_dispatcher_refuses_a_local_agent_sign_in() {
+        // Plan agent-protection E7, before the job runner.
+        let (files, _requests) = mpsc::channel(1);
+        let mut dispatcher = Dispatcher::new(files);
+        let mut feedback = Vec::new();
+        let _ = dispatcher.dispatch(Effect::RunShell(Box::new(local_sign_in())), &mut feedback);
+    }
 
     #[test]
     fn an_approved_project_configuration_is_kept_privately_by_its_hash()

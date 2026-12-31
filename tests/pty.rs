@@ -991,28 +991,88 @@ while IFS= read -r line; do
 done
 "#;
 
-/// Starts guru on `f.txt` with [`FAKE_AGENT`] as agent `fake`, sends a prompt, allows the
-/// agent's write and its command, and waits for the question at the end of the turn. Returns
-/// guru and the paths of `f.txt` and `g.txt`.
-fn run_agent_turn() -> Result<(Guru, std::path::PathBuf, std::path::PathBuf), Box<dyn Error>> {
+/// A container engine for the agent tests: `inspect` prints a running devcontainer, and `exec`
+/// runs the command on this machine, in the directory `-w` names, so that
+/// `container://fake/{path}` is `{path}` here. Agents never run in the local environment (plan
+/// agent-protection), so the tests run them in this container, set as `[container] engine`.
+const FAKE_ENGINE: &str = r#"#!/bin/sh
+case "$1" in
+inspect) cat "$(dirname -- "$0")/inspect.json" ;;
+exec)
+  shift
+  while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+    case "$1" in
+      -w) cd -- "$2" || exit 126; shift ;;
+      -u|-e) shift ;;
+    esac
+    shift
+  done
+  shift 2
+  exec "$@" ;;
+*) exit 1 ;;
+esac
+"#;
+
+/// Writes [`FAKE_ENGINE`] and what its `inspect` prints into `home`, and returns the
+/// configuration that makes it guru's container engine.
+fn fake_container(home: &Path) -> Result<String, Box<dyn Error>> {
     use std::os::unix::fs::PermissionsExt;
-    let home = home_with_file("f.txt", "original\n")?;
-    let agent = home.path().join("fake-agent");
-    std::fs::write(&agent, FAKE_AGENT)?;
+    let dir = home.join("engine");
+    std::fs::create_dir_all(&dir)?;
+    let folder = home.display().to_string();
+    let inspect = format!(
+        r#"[{{"Id":"{id}","Name":"/fake","State":{{"Running":true}},
+"Config":{{"WorkingDir":"/","Env":[],"Labels":{{"devcontainer.local_folder":{folder:?}}}}},
+"Mounts":[],"HostConfig":{{}}}}]"#,
+        id = "0123456789abcdef".repeat(4)
+    );
+    std::fs::write(dir.join("inspect.json"), inspect)?;
+    let engine = dir.join("podman");
+    std::fs::write(&engine, FAKE_ENGINE)?;
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755))?;
+    Ok(format!(
+        "[container]\nengine = {:?}\n",
+        engine.display().to_string()
+    ))
+}
+
+/// Writes `script` as an executable `fake-agent` in `home`, and guru's configuration with it
+/// as agent `fake`, after `before`; returns the agent's path.
+fn configure_fake_agent(
+    home: &Path,
+    script: &str,
+    before: &str,
+) -> Result<std::path::PathBuf, Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    let agent = home.join("fake-agent");
+    std::fs::write(&agent, script)?;
     std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))?;
-    let config_dir = home.path().join("config/guru");
+    let config_dir = home.join("config/guru");
     std::fs::create_dir_all(&config_dir)?;
     std::fs::write(
         config_dir.join("config.toml"),
         format!(
-            "[agents.fake]\ncommand = {:?}\n",
+            "{before}[agents.fake]\ncommand = {:?}\n",
             agent.display().to_string()
         ),
     )?;
+    Ok(agent)
+}
+
+/// Starts guru on `f.txt` in the fake container with [`FAKE_AGENT`] as agent `fake`, moves the
+/// tab page there, sends a prompt, allows the agent's write and its command, and waits for the
+/// question at the end of the turn. Returns guru and the paths of `f.txt` and `g.txt`.
+fn run_agent_turn() -> Result<(Guru, std::path::PathBuf, std::path::PathBuf), Box<dyn Error>> {
+    let home = home_with_file("f.txt", "original\n")?;
+    let container = fake_container(home.path())?;
+    configure_fake_agent(home.path(), FAKE_AGENT, &container)?;
     let file = home.path().join("f.txt");
     let other = home.path().join("g.txt");
-    let mut guru = Guru::start(home, &["f.txt"], false)?;
+    let dir = home.path().display().to_string();
+    let mut guru = Guru::start(home, &[&format!("container://fake{dir}/f.txt")], false)?;
     guru.wait_for("original")?;
+    // Opening a remote file does not move the working directory (design D24).
+    guru.type_keys(&format!(":tcd container://fake{dir}\r"))?;
     guru.type_keys(":Agent new fake\r")?;
     guru.wait_for("fake #1: ready")?;
     guru.type_keys("irewrite f.txt")?;
@@ -1067,6 +1127,23 @@ fn rejecting_a_turn_restores_the_agents_write_and_keeps_its_commands_change()
     guru.type_keys(":qa!\r")?;
     assert_eq!(guru.wait_exit()?, 0);
     assert_eq!(std::fs::read_to_string(&file)?, "original\n");
+    Ok(())
+}
+
+#[test]
+fn an_agent_is_never_started_in_a_local_folder() -> Result<(), Box<dyn Error>> {
+    // Plan agent-protection E1: the agent's program would leave a marker if it ran.
+    let home = home_with_file("f.txt", "original\n")?;
+    let marker = home.path().join("started");
+    let script = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
+    configure_fake_agent(home.path(), &script, "")?;
+    let mut guru = Guru::start(home, &["f.txt"], false)?;
+    guru.wait_for("original")?;
+    guru.type_keys(":Agent new fake\r")?;
+    guru.wait_for("agents run only in a devcontainer or on an SSH host")?;
+    guru.type_keys(":qa!\r")?;
+    assert_eq!(guru.wait_exit()?, 0);
+    assert!(!marker.exists(), "the agent's program never ran");
     Ok(())
 }
 

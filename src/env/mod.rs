@@ -8,11 +8,13 @@
 //! are contract-guarded helpers, and every implementation passes the shared conformance suite
 //! (`src/testing/conformance.rs`).
 
+mod agent;
 mod container;
 mod hostpath;
 mod local;
 mod local_write;
 mod posix;
+mod probe;
 pub(crate) use posix::FIND_PROGRAM;
 mod ssh;
 
@@ -29,12 +31,19 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use crate::core::agent::placement::{CheckFailure, HostFacts, LocalDirs};
 use crate::core::violation;
 
 pub use crate::core::location::{EnvId, EnvPath, Location, PathError};
 pub use crate::core::remote::{EnvInfo, EnvState};
+pub use agent::AgentEnvs;
+pub(crate) use agent::{caught_local, check_agent_env};
+#[doc(hidden)]
+pub use container::read_engine_reports;
 pub use container::{ContainerEnv, ContainerOptions};
+pub(crate) use hostpath::resolve_near;
 pub use local::LocalEnv;
+pub(crate) use probe::{STALE_AFTER, random_token, remove_stale_probes};
 pub use ssh::{Askpass, AskpassTicket, MAX_CONTROL_PATH, SshEnv, SshOptions};
 
 /// Where a remote environment reports changes of its connection; the registry forwards them
@@ -66,6 +75,8 @@ pub enum EnvOp {
     Write,
     /// Connecting to a remote environment.
     Connect,
+    /// Checking whether an agent may run in the environment (plan agent-protection §5.4).
+    HostCheck,
 }
 
 impl fmt::Display for EnvOp {
@@ -82,6 +93,7 @@ impl fmt::Display for EnvOp {
             EnvOp::Process => "control process",
             EnvOp::Write => "write",
             EnvOp::Connect => "connect to",
+            EnvOp::HostCheck => "check agent host",
         })
     }
 }
@@ -209,6 +221,37 @@ impl EnvError {
     #[must_use]
     pub fn kind(&self) -> EnvErrorKind {
         self.kind
+    }
+
+    /// The error of an agent's host check that could not run (plan agent-protection §5.13),
+    /// carrying why.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use guru::core::agent::placement::CheckFailure;
+    /// use guru::env::{EnvError, EnvOp};
+    ///
+    /// let error = EnvError::host_check(CheckFailure::Timeout);
+    /// assert_eq!(error.op(), EnvOp::HostCheck);
+    /// assert_eq!(error.check_failure(), Some(&CheckFailure::Timeout));
+    /// ```
+    #[must_use]
+    pub fn host_check(failure: CheckFailure) -> Self {
+        Self {
+            op: EnvOp::HostCheck,
+            path: None,
+            kind: EnvErrorKind::Other,
+            backup: None,
+            source: io::Error::other(failure),
+        }
+    }
+
+    /// Why an agent's host check could not run, if this error comes from
+    /// [`EnvError::host_check`].
+    #[must_use]
+    pub fn check_failure(&self) -> Option<&CheckFailure> {
+        self.source.get_ref()?.downcast_ref()
     }
 }
 
@@ -673,6 +716,28 @@ pub trait Environment: Send + Sync + fmt::Debug {
         Box::pin(async {})
     }
 
+    /// What the environment reports about itself before an agent runs there (plan
+    /// agent-protection §5.4): the facts the core's `placement::assess` decides on. `local`
+    /// holds guru's directories on this machine, for the probes of an SSH host.
+    ///
+    /// The default fails, so that an environment that does not say what it is can never hold
+    /// an agent. Each environment keeps the facts of its current connection, and only those
+    /// it gathered without an error.
+    fn agent_host_facts<'a>(
+        &'a self,
+        local: &'a LocalDirs,
+    ) -> BoxFuture<'a, Result<HostFacts, EnvError>> {
+        let _ = local;
+        Box::pin(async {
+            Err(EnvError::new(
+                EnvOp::HostCheck,
+                None,
+                EnvErrorKind::Other,
+                "this environment cannot hold an agent",
+            ))
+        })
+    }
+
     /// How long a remote environment has been connected without being used and without a
     /// running process, at `now`; `None` while it is in use or not connected, and always for
     /// the local machine.
@@ -923,6 +988,39 @@ impl EnvHandle {
         self.env.connect().await
     }
 
+    /// What the environment reports about itself before an agent runs there (plan
+    /// agent-protection §5.4).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error of operation [`EnvOp::HostCheck`] if the facts cannot be gathered, or
+    /// if the environment reports facts of another kind than its own.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug and test builds if the environment reports facts of another kind than
+    /// its own (contract violation).
+    pub async fn agent_host_facts(&self, local: &LocalDirs) -> Result<HostFacts, EnvError> {
+        let facts = self.env.agent_host_facts(local).await;
+        let id = self.id();
+        check_facts_kind(&id, &facts);
+        match facts {
+            Ok(facts) if !facts.is_of(&id) => {
+                violation::report(
+                    "EnvHandle::agent_host_facts",
+                    "an environment reports facts of its own kind",
+                );
+                Err(EnvError::new(
+                    EnvOp::HostCheck,
+                    None,
+                    EnvErrorKind::Other,
+                    "the environment reported facts of another kind",
+                ))
+            }
+            facts => facts,
+        }
+    }
+
     /// Closes a remote environment's connection.
     pub async fn disconnect(&self) {
         self.env.disconnect().await;
@@ -962,6 +1060,15 @@ impl EnvHandle {
         }
         self.env.terminal_command(command)
     }
+}
+
+/// The contract of [`EnvHandle::agent_host_facts`]: facts agree with the environment's id.
+#[requires(
+    facts.as_ref().is_err() || facts.as_ref().is_ok_and(|f| f.is_of(id)),
+    "an environment reports facts of its own kind"
+)]
+fn check_facts_kind(id: &EnvId, facts: &Result<HostFacts, EnvError>) {
+    let _ = (id, facts);
 }
 
 /// Finds the environment for an id; implemented by the application's registry.

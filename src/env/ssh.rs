@@ -21,6 +21,13 @@
 //!   connection is reported as [`EnvState::Disconnected`], and the next operation reconnects,
 //!   waiting longer after each failure (from one second up to a minute); buffers keep their
 //!   text meanwhile. Each change of state goes to the [`StatusSink`].
+//! - **No forwarding** (plan agent-protection E9): every `ssh` command guru runs clears agent,
+//!   X11, tunnel, and port forwarding on its command line, which `ssh_config` cannot undo, and
+//!   the control socket's name hashes a tag of these options, so that a master started without
+//!   them is never attached to.
+//! - **The host check** of an agent (plan agent-protection §5.6) writes a new token to a probe
+//!   file in each of guru's private directories here, and asks the host to read the same
+//!   paths: a host that reads one back is this machine, or shares that directory with it.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -45,7 +52,32 @@ use super::{
     EnvOp, EnvPath, EnvState, Environment, FileKind, FileStat, MAX_SYMLINKS, ProcessStatus,
     RemoveKind, StatusSink, StdioSpec, WriteMethod, WriteOptions, WriteReport,
 };
+use crate::core::agent::placement::{
+    CheckFailure, HostFacts, LocalDirs, Probe, SshFacts, TOKEN_LEN, parse_probe_output,
+};
 use crate::core::location::SshHost;
+
+/// The tag hashed before a host's id in its control socket's name: it changes whenever the
+/// options a master is started with change in a way that matters for safety, so that a
+/// master started with older options is never attached to (plan agent-protection E9, D12).
+const CONTROL_TAG: &[u8] = b"guru-ssh-2\0";
+
+/// The options that clear every kind of forwarding (plan agent-protection E9). Given on the
+/// command line, they come before every configuration file.
+const NO_FORWARDING: [&str; 5] = [
+    "ForwardAgent=no",
+    "ForwardX11=no",
+    "ForwardX11Trusted=no",
+    "Tunnel=no",
+    "ClearAllForwardings=yes",
+];
+
+/// What the host runs to read the probe files: each path is a positional parameter, never
+/// part of the script's text, and each file's content is followed by a line break.
+const PROBE_SCRIPT: &str = r#"for f; do cat -- "$f" 2>/dev/null; printf '\n'; done"#;
+
+/// How long the host may take to read the probe files.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The most bytes asked for in one SFTP read.
 const READ_CHUNK: u32 = 64 * 1024;
@@ -196,6 +228,9 @@ pub struct SshEnv {
     /// connection after the call that made them has returned (review M7 H-5).
     state: Arc<tokio::sync::Mutex<ConnState>>,
     usage: Arc<Usage>,
+    /// The host facts of the connection they were gathered on: only success is kept, and a
+    /// new connection is checked again (plan agent-protection §5.4).
+    facts: tokio::sync::Mutex<Option<(std::sync::Weak<Connection>, HostFacts)>>,
 }
 
 /// `ssh`'s process group while it starts a master (review M7 L-2): if the start is
@@ -380,6 +415,7 @@ impl SshEnv {
                 children: AtomicUsize::new(0),
                 connected: AtomicBool::new(false),
             }),
+            facts: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -397,10 +433,14 @@ impl SshEnv {
             .unwrap_or_else(PoisonError::into_inner) = Instant::now();
     }
 
-    /// The name of this host's control socket and log: a hash of its id, short enough for
-    /// the socket-path limit.
+    /// The name of this host's control socket and log: a hash of [`CONTROL_TAG`] and its id,
+    /// short enough for the socket-path limit.
     fn control_paths(&self) -> (PathBuf, PathBuf) {
-        let hash = blake3::hash(self.id.to_string().as_bytes()).to_hex();
+        let hash = blake3::Hasher::new()
+            .update(CONTROL_TAG)
+            .update(self.id.to_string().as_bytes())
+            .finalize()
+            .to_hex();
         let short = hash.get(..16).unwrap_or_default();
         (
             self.options.control_dir.join(format!("c-{short}")),
@@ -408,11 +448,16 @@ impl SshEnv {
         )
     }
 
-    /// The options every `ssh` command guru runs for this host shares.
+    /// The options every `ssh` command guru runs for this host shares: forwarding is always
+    /// off (plan agent-protection E9).
     fn common_args(&self, cmd: &mut Vec<OsString>) {
         if let Some(config) = &self.options.config_file {
             cmd.push("-F".into());
             cmd.push(config.into());
+        }
+        for option in NO_FORWARDING {
+            cmd.push("-o".into());
+            cmd.push(option.into());
         }
         if let Some(port) = self.host.port() {
             cmd.push("-p".into());
@@ -539,6 +584,7 @@ impl SshEnv {
             info: EnvInfo {
                 home: Some(home.clone()),
                 workdir: Some(home),
+                ..EnvInfo::default()
             },
             control,
         })
@@ -1202,6 +1248,91 @@ impl SshEnv {
     }
 
     /// Starts a process through the wrapper.
+    /// What the host check needs (plan agent-protection §5.4, §5.6), gathered once for each
+    /// connection: concurrent checks wait for the first, and only success is kept.
+    async fn host_facts(&self, local: &LocalDirs) -> Result<HostFacts, EnvError> {
+        let conn = self.connection().await?;
+        let mut cache = self.facts.lock().await;
+        if let Some((seen, facts)) = &*cache
+            && seen.upgrade().is_some_and(|seen| Arc::ptr_eq(&seen, &conn))
+        {
+            return Ok(facts.clone());
+        }
+        let facts = HostFacts::Ssh(self.probe(local).await?);
+        *cache = Some((Arc::downgrade(&conn), facts.clone()));
+        Ok(facts)
+    }
+
+    /// Writes the probe files, asks the host to read them, and removes them.
+    async fn probe(&self, local: &LocalDirs) -> Result<SshFacts, EnvError> {
+        let control = self.options.control_dir.clone();
+        let dirs = (
+            control,
+            local.home.clone(),
+            local.state.clone(),
+            local.config.clone(),
+        );
+        let probes = tokio::task::spawn_blocking(move || Probes::make(dirs))
+            .await
+            .map_err(|_| EnvError::host_check(CheckFailure::LocalFile(std::io::ErrorKind::Other)))?
+            .map_err(EnvError::host_check)?;
+        let read = self.read_probes(&probes).await;
+        let tokens = probes.tokens.clone();
+        let (home, config) = (probes.home, probes.config);
+        // The guards remove the files, off the async threads.
+        let _ = tokio::task::spawn_blocking(move || drop(probes)).await;
+        let lines = read?;
+        let mut found = lines.iter().zip(tokens.iter()).map(|(line, token)| {
+            if line.as_str() == token.as_str() {
+                Probe::Matched
+            } else {
+                Probe::NotMatched
+            }
+        });
+        let mut next = || found.next().unwrap_or(Probe::NotMatched);
+        let control_dir = next();
+        let home = home.then(&mut next);
+        let state_dir = next();
+        let config_dir = config.then(&mut next);
+        Ok(SshFacts {
+            host: self.host.clone(),
+            control_dir,
+            home,
+            state_dir,
+            config_dir,
+        })
+    }
+
+    /// Runs [`PROBE_SCRIPT`] on the host with the probe files' paths, and splits its output
+    /// into one line for each.
+    async fn read_probes(&self, probes: &Probes) -> Result<Vec<String>, EnvError> {
+        let paths = probes
+            .files
+            .iter()
+            .map(|file| file.path().to_str().map(str::to_owned))
+            .collect::<Option<Vec<String>>>()
+            .ok_or_else(|| EnvError::host_check(CheckFailure::NotUtf8))?;
+        let spec = CommandSpec::new("sh")
+            .args(["-c", PROBE_SCRIPT, "sh"])
+            .args(&paths)
+            .stdin(StdioSpec::Null)
+            .stdout(StdioSpec::Piped)
+            .stderr(StdioSpec::Null);
+        let mut child = self.spawn_process(&spec).await?;
+        // One more byte than a full answer, so that a longer one is seen.
+        let limit = (TOKEN_LEN + 1) * paths.len() + 1;
+        let read = tokio::time::timeout(PROBE_TIMEOUT, read_all(&mut child, limit)).await;
+        let output = match read {
+            Ok(output) => output?,
+            Err(_) => {
+                let _ = child.kill().await;
+                return Err(EnvError::host_check(CheckFailure::Timeout));
+            }
+        };
+        parse_probe_output(&output, paths.len())
+            .map_err(|error| EnvError::host_check(CheckFailure::Probe(error)))
+    }
+
     async fn spawn_process(&self, command: &CommandSpec) -> Result<Child, EnvError> {
         let conn = self.connection().await?;
         let argv = posix::wrapped(command)?;
@@ -1264,6 +1395,96 @@ impl SshEnv {
             }),
         ))
     }
+}
+
+/// The probe files of one host check, with their tokens, in the order the host reads them:
+/// the control directory, the home directory if it was probed, the state directory, and the
+/// configuration directory if it exists.
+struct Probes {
+    files: Vec<super::probe::ProbeFile>,
+    tokens: Vec<zeroize::Zeroizing<String>>,
+    home: bool,
+    config: bool,
+}
+
+impl Probes {
+    /// Makes the probe files. The home directory is skipped when it is unset, missing, or not
+    /// writable by guru, and the configuration directory when it does not exist; any other
+    /// failure fails the check closed. It blocks.
+    fn make(
+        (control, home, state, config): (
+            PathBuf,
+            Option<PathBuf>,
+            Option<PathBuf>,
+            Option<PathBuf>,
+        ),
+    ) -> Result<Self, CheckFailure> {
+        use std::io::ErrorKind;
+        let mut probes = Self {
+            files: Vec::with_capacity(4),
+            tokens: Vec::with_capacity(4),
+            home: false,
+            config: false,
+        };
+        let mut add = |dir: &Path| -> std::io::Result<()> {
+            let token = super::probe::random_token()?;
+            probes
+                .files
+                .push(super::probe::ProbeFile::create(dir, &token)?);
+            probes.tokens.push(token);
+            Ok(())
+        };
+        let failed = |e: std::io::Error| CheckFailure::LocalFile(e.kind());
+        add(&control).map_err(failed)?;
+        let home = match home {
+            Some(home) => match add(&home) {
+                Ok(()) => true,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::PermissionDenied
+                            | ErrorKind::ReadOnlyFilesystem
+                            | ErrorKind::NotFound
+                    ) =>
+                {
+                    false
+                }
+                Err(e) => return Err(failed(e)),
+            },
+            None => false,
+        };
+        let state = state.ok_or(CheckFailure::LocalFile(ErrorKind::NotFound))?;
+        add(&state).map_err(failed)?;
+        let config = match config {
+            Some(config) => match add(&config) {
+                Ok(()) => true,
+                Err(e) if e.kind() == ErrorKind::NotFound => false,
+                Err(e) => return Err(failed(e)),
+            },
+            None => false,
+        };
+        probes.home = home;
+        probes.config = config;
+        Ok(probes)
+    }
+}
+
+/// Reads a process's standard output, at most `limit` bytes, and waits for it to exit.
+async fn read_all(child: &mut Child, limit: usize) -> Result<Vec<u8>, EnvError> {
+    let mut output = Vec::new();
+    if let Some(stdout) = child.take_stdout() {
+        stdout
+            .take(u64::try_from(limit).unwrap_or(u64::MAX))
+            .read_to_end(&mut output)
+            .await
+            .map_err(|e| EnvError::io(EnvOp::Process, None, e))?;
+    }
+    if output.len() < limit {
+        child.wait().await?;
+    } else {
+        let _ = child.kill().await;
+    }
+    Ok(output)
 }
 
 /// How a replacing write failed.
@@ -1693,6 +1914,13 @@ impl Environment for SshEnv {
         .boxed()
     }
 
+    fn agent_host_facts<'a>(
+        &'a self,
+        local: &'a LocalDirs,
+    ) -> BoxFuture<'a, Result<HostFacts, EnvError>> {
+        self.host_facts(local).boxed()
+    }
+
     fn idle_for(&self, now: Instant) -> Option<Duration> {
         if !self.usage.connected.load(Ordering::Acquire)
             || self.usage.children.load(Ordering::Acquire) > 0
@@ -1903,6 +2131,123 @@ mod tests {
         let line = args.last().expect("a command line");
         assert!(line.contains("'ls '\\''a b'\\'''"), "{line}");
         assert!(line.contains("'/home/alice'"), "{line}");
+    }
+
+    #[test]
+    fn every_ssh_command_clears_forwarding() {
+        let env = SshEnv::new(host(), SshOptions::new(PathBuf::from("/run/guru/ssh")));
+        let mut args = Vec::new();
+        env.common_args(&mut args);
+        let terminal = env
+            .terminal_command(&CommandSpec::new("sh"))
+            .expect("a command");
+        for args in [args, terminal.arguments().to_vec()] {
+            for option in NO_FORWARDING {
+                let at = args.iter().position(|a| a == option);
+                assert!(
+                    at.is_some_and(|i| i > 0 && args.get(i - 1).is_some_and(|o| o == "-o")),
+                    "{option}: {args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn control_paths_name_the_hardening_so_older_masters_are_never_used() {
+        let env = SshEnv::new(host(), SshOptions::new(PathBuf::from("/run/guru/ssh")));
+        let (control, log) = env.control_paths();
+        let name = control
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("a name");
+        assert!(name.starts_with("c-") && name.len() == 18, "{name}");
+        assert!(name[2..].bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+        // The name guru 0.1.2 gave the master, a hash of the id alone, is not used.
+        let old = blake3::hash(env.id.to_string().as_bytes()).to_hex();
+        assert_ne!(Some(&name[2..]), old.get(..16));
+        assert_eq!(
+            log.file_name().and_then(|n| n.to_str()),
+            Some(format!("l-{}", &name[2..]).as_str())
+        );
+    }
+
+    #[test]
+    fn probe_files_go_where_they_are_asked_and_skip_what_cannot_be_probed() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let made = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).expect("mkdir");
+            path
+        };
+        let (control, home, state) = (made("control"), made("home"), made("state"));
+        let probes = Probes::make((
+            control.clone(),
+            Some(home.clone()),
+            Some(state.clone()),
+            Some(dir.path().join("no-config")),
+        ))
+        .expect("probes");
+        assert!(probes.home);
+        assert!(
+            !probes.config,
+            "a missing configuration directory is not probed"
+        );
+        let parents: Vec<&Path> = probes
+            .files
+            .iter()
+            .filter_map(|f| f.path().parent())
+            .collect();
+        assert_eq!(parents, [control.as_path(), &home, &state]);
+        assert_eq!(probes.tokens.len(), 3);
+        assert_ne!(probes.tokens.first(), probes.tokens.get(1));
+        let paths: Vec<PathBuf> = probes
+            .files
+            .iter()
+            .map(|f| f.path().to_path_buf())
+            .collect();
+        drop(probes);
+        assert!(paths.iter().all(|p| !p.exists()), "the guards removed them");
+        // No home: skipped. No state directory: the check fails closed.
+        let probes = Probes::make((control.clone(), None, Some(state.clone()), None));
+        assert!(probes.is_ok_and(|p| !p.home && p.files.len() == 2));
+        assert!(matches!(
+            Probes::make((control.clone(), None, None, None)),
+            Err(CheckFailure::LocalFile(_))
+        ));
+        // A control directory that is a link fails the check closed.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&control, &link).expect("link");
+        assert!(matches!(
+            Probes::make((link, None, Some(state), None)),
+            Err(CheckFailure::LocalFile(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_probe_script_prints_one_line_for_each_path() {
+        // The script, run by a local shell with the paths as positional parameters: a file
+        // that exists prints its token, a missing one an empty line.
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let first = crate::env::random_token().expect("a token");
+        let third = crate::env::random_token().expect("a token");
+        let one = dir.path().join("one; rm -rf x");
+        let three = dir.path().join("$(three)");
+        std::fs::write(&one, first.as_bytes()).expect("write");
+        std::fs::write(&three, third.as_bytes()).expect("write");
+        let output = tokio::process::Command::new("sh")
+            .args(["-c", PROBE_SCRIPT, "sh"])
+            .arg(&one)
+            .arg(dir.path().join("missing"))
+            .arg(&three)
+            .output()
+            .await
+            .expect("sh runs");
+        let lines = parse_probe_output(&output.stdout, 3).expect("three lines");
+        assert_eq!(
+            lines,
+            vec![first.to_string(), String::new(), third.to_string()]
+        );
+        assert!(output.stdout.len() <= (TOKEN_LEN + 1) * 3);
     }
 
     #[test]

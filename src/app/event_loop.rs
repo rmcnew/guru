@@ -23,7 +23,7 @@ use super::dispatch::Dispatcher;
 use crate::core::editor::Editor;
 use crate::core::event::{
     Effect, Event, ExitStatus, ServiceMessage, ShellJob, ShellMode, ShellOutcome, ShutdownReason,
-    TerminalEvent,
+    TerminalEvent, check_shell_job,
 };
 
 /// How long one batch of events may take before the loop draws and looks for input again.
@@ -233,12 +233,17 @@ async fn carry_out(
 ) -> Option<ExitStatus> {
     match effect {
         Effect::RunShell(job) if matches!(job.mode, ShellMode::Terminal { .. }) => {
-            // SIGTERM and SIGHUP end guru while a command has the terminal, as they do
-            // otherwise. Dropping the handoff kills the command; the terminal is restored as
-            // guru exits, and nothing is drawn before.
-            let result = tokio::select! {
-                result = screen.run_in_terminal(&job) => result,
-                Some(reason) = out.signals.recv() => return Some(shut_down(reason, out)),
+            // An agent's sign-in runs only where the agent runs (plan agent-protection E7):
+            // a job that would run elsewhere ends here, before the terminal is released.
+            let result = match check_shell_job(&job) {
+                Err(error) => Err(error),
+                // SIGTERM and SIGHUP end guru while a command has the terminal, as they do
+                // otherwise. Dropping the handoff kills the command; the terminal is restored
+                // as guru exits, and nothing is drawn before.
+                Ok(()) => tokio::select! {
+                    result = screen.run_in_terminal(&job) => result,
+                    Some(reason) = out.signals.recv() => return Some(shut_down(reason, out)),
+                },
             };
             out.feedback.push(Event::Service(ServiceMessage::ShellDone {
                 id: job.id,
@@ -532,6 +537,61 @@ mod tests {
             self.handed_over += 1;
             Box::pin(std::future::pending())
         }
+    }
+
+    /// A screen that must never be handed the terminal.
+    #[derive(Debug, Default)]
+    struct KeptScreen;
+
+    impl Screen for KeptScreen {
+        fn draw(&mut self, _editor: &Editor) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn run_in_terminal<'a>(
+            &'a mut self,
+            _job: &'a ShellJob,
+        ) -> BoxFuture<'a, Result<ShellOutcome, String>> {
+            panic!("the terminal was released");
+        }
+    }
+
+    /// An agent's sign-in that would run on the local machine: a bug in the core.
+    fn local_sign_in() -> ShellJob {
+        let id: crate::core::location::EnvId = "ssh://build-01".parse().expect("an id");
+        let host = crate::core::agent::placement::AgentHost::try_from(id).expect("a host");
+        ShellJob {
+            id: 7,
+            env: crate::core::location::EnvId::Local,
+            cwd: None,
+            shell: "sh".to_string(),
+            command: Some("exit 3".to_string()),
+            mode: ShellMode::Terminal { prompt: false },
+            environment: Vec::new(),
+            origin: crate::core::event::ShellOrigin::AgentSignIn(host),
+        }
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "contracts are checked only with debug assertions"
+    )]
+    #[should_panic(expected = "an agent's sign-in runs only where the agent runs")]
+    async fn a_local_agent_sign_in_is_refused_without_releasing_the_terminal() {
+        // Plan agent-protection E7: the check comes before the terminal is handed over, so
+        // the screen's panic is never reached.
+        let mut h = harness(1);
+        let (_signals, mut signals_rx) = mpsc::channel(1);
+        let mut feedback = Vec::new();
+        let mut out = Outlet {
+            editor: &mut h.editor,
+            dispatcher: &mut h.dispatcher,
+            signals: &mut signals_rx,
+            feedback: &mut feedback,
+        };
+        let job = Effect::RunShell(Box::new(local_sign_in()));
+        let _ = carry_out(job, &mut KeptScreen, &mut out).await;
     }
 
     #[tokio::test(start_paused = true)]

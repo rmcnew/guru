@@ -23,6 +23,106 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
 use super::{DirEntry, FileKind};
 
+/// The most symbolic links [`resolve_near`] follows for one path, as Linux's `MAXSYMLINKS`.
+const MAX_LINKS: usize = 40;
+
+/// A component still to be resolved by [`resolve_near`].
+enum Part {
+    Parent,
+    Name(std::ffi::OsString),
+}
+
+/// Pushes the components of `path` onto `parts`, the first on top.
+fn push_parts(parts: &mut Vec<Part>, path: &Path) {
+    use std::path::Component;
+    let named: Vec<Part> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::ParentDir => Some(Part::Parent),
+            Component::Normal(name) => Some(Part::Name(name.to_os_string())),
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
+        })
+        .collect();
+    parts.extend(named.into_iter().rev());
+}
+
+/// Resolves a path on this machine as far as it exists (plan agent-protection §5.7), as the
+/// kernel would when the path is opened: one component at a time, each symbolic link replaced
+/// by where it leads, also when that does not exist yet, and `..` taking a component off what
+/// is resolved so far. Components that do not exist are appended as they are. A path that
+/// does not exist yet, such as `~/.cache/guru`, a socket under a linked `/var/run`, or a
+/// dangling link to `~/.config/guru`, is then in the same form as the canonical paths it is
+/// compared with.
+///
+/// Returns the path and whether it was resolved: when a component cannot be inspected
+/// (`EACCES`), the links loop or are more than [`MAX_LINKS`], or the path is relative, the
+/// path is only normalized, and `false` says so. It blocks; callers run it with
+/// `spawn_blocking`, or at startup.
+pub(crate) fn resolve_near(path: &Path) -> (PathBuf, bool) {
+    let unresolved = || (normalized(path), false);
+    if !path.is_absolute() {
+        return unresolved();
+    }
+    let mut parts = Vec::new();
+    push_parts(&mut parts, path);
+    // Always canonical as far as it exists: `..` may take a component off.
+    let mut resolved = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(part) = parts.pop() {
+        let name = match part {
+            Part::Parent => {
+                resolved.pop();
+                continue;
+            }
+            Part::Name(name) => name,
+        };
+        let candidate = resolved.join(&name);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                links += 1;
+                if links > MAX_LINKS {
+                    return unresolved();
+                }
+                let Ok(target) = std::fs::read_link(&candidate) else {
+                    return unresolved();
+                };
+                if target.is_absolute() {
+                    resolved = PathBuf::from("/");
+                }
+                push_parts(&mut parts, &target);
+            }
+            Ok(_) => resolved = candidate,
+            // Nothing is there yet, so it is no link: it is appended as it is.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                resolved = candidate;
+            }
+            Err(_) => return unresolved(),
+        }
+    }
+    (resolved, true)
+}
+
+/// `path` with `.` left out and `..` taking a component off, without the file system.
+fn normalized(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Why the host path cannot be used.
 #[derive(Debug)]
 pub(super) enum HostError {
@@ -503,6 +603,88 @@ mod tests {
     use std::io::{Read, Write};
 
     use super::*;
+
+    #[test]
+    fn resolve_near_resolves_links_and_appends_missing_components() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let root = dir.path().canonicalize().expect("canonical");
+        std::fs::create_dir(root.join("real")).expect("mkdir");
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).expect("link");
+        // Through a link, to a path that does not exist yet.
+        let (resolved, ok) = resolve_near(&root.join("link/missing/../sock"));
+        assert!(ok);
+        assert_eq!(resolved, root.join("real/sock"));
+        // An existing path is canonical.
+        assert_eq!(resolve_near(&root.join("link")), (root.join("real"), true));
+        assert_eq!(resolve_near(Path::new("/")), (PathBuf::from("/"), true));
+    }
+
+    #[test]
+    fn resolve_near_keeps_a_loop_of_links_normalized_and_says_so() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let root = dir.path().canonicalize().expect("canonical");
+        std::os::unix::fs::symlink(root.join("b"), root.join("a")).expect("link");
+        std::os::unix::fs::symlink(root.join("a"), root.join("b")).expect("link");
+        let (resolved, ok) = resolve_near(&root.join("a/./x"));
+        assert!(!ok);
+        assert_eq!(resolved, root.join("a/x"));
+    }
+
+    #[test]
+    fn resolve_near_follows_a_dangling_link_to_where_it_leads() {
+        // Review agent-protection H-1: a link to guru's configuration directory before it is
+        // made, in a harmless directory or in the project, is a mount of that directory.
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let root = dir.path().canonicalize().expect("canonical");
+        let config = root.join("home/me/.config/guru");
+        std::fs::create_dir_all(root.join("harmless")).expect("mkdir");
+        std::os::unix::fs::symlink(&config, root.join("harmless/link")).expect("link");
+        assert_eq!(
+            resolve_near(&root.join("harmless/link")),
+            (config.clone(), true)
+        );
+        assert_eq!(
+            resolve_near(&root.join("harmless/link/config.toml")),
+            (config.join("config.toml"), true)
+        );
+        // A relative link is read from its own directory.
+        std::fs::create_dir_all(root.join("home/me/src/app")).expect("mkdir");
+        std::os::unix::fs::symlink("../../.config/guru", root.join("home/me/src/app/.cfg"))
+            .expect("link");
+        assert_eq!(
+            resolve_near(&root.join("home/me/src/app/.cfg")),
+            (config, true)
+        );
+    }
+
+    #[test]
+    fn resolve_near_follows_a_chain_of_dangling_relative_links() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let root = dir.path().canonicalize().expect("canonical");
+        let target = root.join("home/me/.config/guru/config.toml");
+        std::fs::create_dir(root.join("x")).expect("mkdir");
+        // x/a -> ../b -> c/../d -> {target}, which does not exist.
+        std::os::unix::fs::symlink("../b", root.join("x/a")).expect("link");
+        std::os::unix::fs::symlink("c/../d", root.join("b")).expect("link");
+        std::os::unix::fs::symlink(&target, root.join("d")).expect("link");
+        assert_eq!(resolve_near(&root.join("x/a")), (target, true));
+    }
+
+    #[test]
+    fn resolve_near_refuses_a_loop_behind_a_dangling_link_and_relative_paths() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let root = dir.path().canonicalize().expect("canonical");
+        // `start` leads into a loop through a directory that does not exist.
+        std::os::unix::fs::symlink(root.join("loop/x"), root.join("start")).expect("link");
+        std::os::unix::fs::symlink(root.join("start"), root.join("loop")).expect("link");
+        let (resolved, ok) = resolve_near(&root.join("start"));
+        assert!(!ok);
+        assert_eq!(resolved, root.join("start"));
+        assert_eq!(
+            resolve_near(Path::new("a/../b")),
+            (PathBuf::from("b"), false)
+        );
+    }
 
     fn beneath(root: &Path, rest: &str) -> Beneath {
         Beneath::new(root, rest.as_bytes()).expect("a path")

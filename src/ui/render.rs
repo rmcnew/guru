@@ -2249,9 +2249,14 @@ mod tests {
     /// Opens `text` as the file `name` in an editor made with `config`, parses it as the
     /// syntax worker would, and highlights the lines shown.
     fn editor_with_config(text: &str, name: &str, config: EditorConfig) -> Editor {
-        let mut editor = Editor::new(config, Arc::new(ManualClock::default()));
         let path = EnvPath::new(name).expect("absolute path");
-        let effects = editor.open(vec![Location::local(path)]);
+        editor_at(text, Location::local(path), config)
+    }
+
+    /// [`editor_with_config`], with the file at `location`.
+    fn editor_at(text: &str, location: Location, config: EditorConfig) -> Editor {
+        let mut editor = Editor::new(config, Arc::new(ManualClock::default()));
+        let effects = editor.open(vec![location]);
         let Some(Effect::LoadFile { buffer, .. }) = effects.first().cloned() else {
             panic!("opening a file asks to load it");
         };
@@ -3128,7 +3133,11 @@ mod tests {
             cwd: Some(EnvPath::new("/test").expect("absolute path")),
             ..EditorConfig::default()
         };
-        let mut editor = editor_with_config("fn main() {}", "/test/main.rs", config);
+        // Agents run only in a container or on an SSH host.
+        let env = "container://test".parse().expect("an id");
+        let file = Location::new(env, EnvPath::new("/test/main.rs").expect("absolute path"));
+        let mut editor = editor_at("fn main() {}", file, config);
+        keys(&mut editor, ":cd container://test/test<CR>");
         let effects = editor.handle(Event::Terminal(TerminalEvent::Paste(String::new())));
         run_parses(&mut editor, effects);
         keys(&mut editor, ":Agent new<CR>");

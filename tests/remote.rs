@@ -323,6 +323,45 @@ async fn an_ssh_host_conforms() -> TestResult {
     conformance::check_files(&env, &server.workdir("files")?, &LocalFixtures).await?;
     conformance::check_writes(&env, &server.workdir("writes")?, &LocalFixtures).await?;
     conformance::check_processes(&env).await?;
+    conformance::check_host_facts(&env).await?;
+    env.disconnect().await;
+    Ok(())
+}
+
+/// Plan agent-protection §5.6: the test's `sshd` is this machine, reached as the same user,
+/// so the host reads guru's probe files back and an agent is refused there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires sshd and ssh"]
+async fn this_machine_reached_over_ssh_is_refused_for_agents() -> TestResult {
+    use guru::core::agent::placement::{
+        Assessment, HostFacts, LocalDirs, PlacementError, Probe, assess,
+    };
+    let server = Server::start(None)?;
+    let env = EnvHandle::new(Arc::new(SshEnv::new(Server::host()?, server.options())));
+    let state = server.dir.path().join("state");
+    std::fs::create_dir(&state)?;
+    let local = LocalDirs {
+        state: Some(state.clone()),
+        control: Some(server.control.clone()),
+        ..LocalDirs::default()
+    };
+    let facts = env.agent_host_facts(&local).await?;
+    let HostFacts::Ssh(ssh) = &facts else {
+        return Err(format!("not SSH facts: {facts:?}").into());
+    };
+    assert_eq!(ssh.control_dir, Probe::Matched);
+    assert_eq!(ssh.state_dir, Probe::Matched);
+    assert!(matches!(
+        assess(&facts, &local, None),
+        Assessment::Refused(PlacementError::SameMachine { .. })
+    ));
+    // The probe files are gone, here and so on the host.
+    for dir in [&server.control, &state] {
+        let left = std::fs::read_dir(dir)?
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with(".guru-probe-"));
+        assert!(!left, "{}", dir.display());
+    }
     env.disconnect().await;
     Ok(())
 }
@@ -683,6 +722,150 @@ impl Container {
     }
 }
 
+/// Runs Alpine as a devcontainer: a host folder mounted at `/work`, which the CLI's label
+/// names as the project, with `options` for `podman run`, under `name` if one is given. Its
+/// network and IPC namespaces are its own, whatever the engine's defaults are (the guru
+/// devcontainer's `containers.conf` shares the host's).
+fn devcontainer(options: &[String], name: Option<&str>) -> Result<Container, Box<dyn Error>> {
+    let mount = tempfile::tempdir()?;
+    let source = mount.path().canonicalize()?;
+    let name = name.map_or_else(
+        || {
+            format!(
+                "guru-test-dc-{}-{}",
+                std::process::id(),
+                source
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("x")
+                    .replace(|c: char| !c.is_ascii_alphanumeric(), "")
+            )
+        },
+        str::to_owned,
+    );
+    run(Command::new("podman")
+        .args(["run", "-d", "--rm", "--name", &name, "-v"])
+        .arg(format!("{}:/work", source.display()))
+        .arg("--label")
+        .arg(format!("devcontainer.local_folder={}", source.display()))
+        .args(["--network", "none", "--ipc", "private"])
+        .args(options)
+        .args(["docker.io/library/alpine:3.20", "sleep", "600"])
+        .stdout(Stdio::null()))?;
+    Ok(Container { name, mount })
+}
+
+/// Plan agent-protection §5.7: what a container reaches on this machine decides whether an
+/// agent may start there, with the real engine's reports.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires podman"]
+async fn podman_containers_are_refused_or_asked_about_by_what_they_reach() -> TestResult {
+    use guru::core::agent::placement::{
+        Acknowledged, Assessment, Finding, LocalDirs, PlacementError, Tier, assess,
+    };
+    // A home directory, guru's configuration in it, and an engine's socket, all made here.
+    let here = tempfile::tempdir()?;
+    let root = here.path().canonicalize()?;
+    let home = root.join("home");
+    let config = home.join(".config/guru");
+    std::fs::create_dir_all(&config)?;
+    std::fs::write(config.join("config.toml"), "")?;
+    let socket = root.join("engine.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket)?;
+    let local = LocalDirs {
+        home: Some(home.clone()),
+        config: Some(config.clone()),
+        host_control: vec![socket.clone()],
+        ..LocalDirs::default()
+    };
+    let assessed = async |container: &Container| -> Result<Assessment, Box<dyn Error>> {
+        let facts = container.env()?.agent_host_facts(&local).await?;
+        Ok(assess(&facts, &local, None))
+    };
+    let volume = |source: &std::path::Path, destination: &str| {
+        vec![
+            "-v".to_owned(),
+            format!("{}:{destination}:ro", source.display()),
+        ]
+    };
+
+    // A plain devcontainer starts.
+    let plain = devcontainer(&[], None)?;
+    assert_eq!(assessed(&plain).await?, Assessment::Allowed);
+    // The core maps the project's files through its verified mount (plan agent-protection
+    // §5.10).
+    let info = plain.env()?.connect().await?;
+    let project = guru::core::remote::MountMap {
+        local: EnvPath::from_local(&plain.source()?)?,
+        container: EnvPath::new("/work")?,
+    };
+    assert!(info.mounts.contains(&project), "{:?}", info.mounts);
+    assert!(info.mount_points.contains(&project.container));
+    // A container the CLI did not make does not.
+    let other = Container::run("docker.io/library/alpine:3.20", &["sleep", "600"])?;
+    assert!(matches!(
+        assessed(&other).await?,
+        Assessment::Refused(PlacementError::NotDevcontainer { .. })
+    ));
+    // The home directory, the engine's socket, and one file of guru's configuration refuse.
+    for (options, what) in [
+        (volume(&home, "/home/me"), "the home directory"),
+        (volume(&socket, "/run/engine.sock"), "the engine's socket"),
+        (
+            volume(&config.join("config.toml"), "/etc/guru.toml"),
+            "guru's configuration",
+        ),
+    ] {
+        let container = devcontainer(&options, None)?;
+        match assessed(&container).await? {
+            Assessment::Refused(PlacementError::GivesControl { findings, .. }) => {
+                assert!(findings.iter().all(|f| f.tier() == Tier::Refuse), "{what}");
+            }
+            other => return Err(format!("{what}: {other:?}").into()),
+        }
+    }
+    // A privileged container is asked about, and starts once acknowledged for its id.
+    let privileged = devcontainer(&["--privileged".to_owned()], None)?;
+    let env = privileged.env()?;
+    let facts = env.agent_host_facts(&local).await?;
+    let Assessment::Ask(findings) = assess(&facts, &local, None) else {
+        return Err("a privileged container is asked about".into());
+    };
+    assert!(findings.contains(&Finding::Privileged), "{findings:?}");
+    let guru::core::agent::placement::HostFacts::Container(container) = &facts else {
+        return Err("container facts".into());
+    };
+    let acknowledged = Acknowledged {
+        container_id: container.id.clone(),
+        findings: findings.clone(),
+    };
+    assert_eq!(
+        assess(&facts, &local, Some(&acknowledged)),
+        Assessment::Allowed
+    );
+    // Made again under the same name, it has a new id: guru loses the old one and asks again.
+    let name = privileged.name.clone();
+    drop(privileged);
+    let again = devcontainer(&["--privileged".to_owned()], Some(&name))?;
+    let lost = env.stat(&container_path("/tmp")?).await;
+    assert!(
+        lost.as_ref()
+            .is_err_and(|e| e.kind() == guru::env::EnvErrorKind::Disconnected),
+        "{lost:?}"
+    );
+    let facts = env.agent_host_facts(&local).await?;
+    assert!(matches!(
+        &facts,
+        guru::core::agent::placement::HostFacts::Container(c) if c.id != container.id
+    ));
+    assert!(matches!(
+        assess(&facts, &local, Some(&acknowledged)),
+        Assessment::Ask(_)
+    ));
+    drop(again);
+    Ok(())
+}
+
 fn container_path(text: &str) -> Result<EnvPath, Box<dyn Error>> {
     Ok(EnvPath::new(text)?)
 }
@@ -708,6 +891,7 @@ async fn an_alpine_container_conforms_inside_and_in_its_bind_mount() -> TestResu
         .await?;
     conformance::check_writes(&env, &writes, &inside).await?;
     conformance::check_processes(&env).await?;
+    conformance::check_host_facts(&env).await?;
     // In the mount: host paths.
     let mounted = MountFixtures {
         destination: "/work".to_owned(),

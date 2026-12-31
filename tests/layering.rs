@@ -7,6 +7,11 @@
 //! The check works on source text with comments and string literals removed, and expands `use`
 //! trees (`use std::{env, fs};`) into full paths, so a forbidden name inside a comment or a
 //! string never counts and a grouped import is still caught.
+//!
+//! The ACP service (`src/acp/`, its tests included) also names no way to the local
+//! environment, because agents never run there (plan agent-protection E8): it reaches
+//! environments only through `env::AgentEnvs`. This is a tripwire for the ordinary ways of
+//! writing the mistake; the checks at run time are what enforce the rule.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,6 +29,12 @@ const SERVICE_MODULES: &[&str] = &[
     "acp",
     "testing",
 ];
+
+/// Names that `src/acp/` may not use: each gives a way to the local environment.
+const ACP_FORBIDDEN_NAMES: &[&str] = &["LocalEnv", "EnvRegistry", "EnvResolver"];
+
+/// Paths that `src/acp/` may not end a path with: the local environment's id.
+const ACP_FORBIDDEN_ENDS: &[&str] = &["EnvId::Local", "EnvId::default"];
 
 /// One layer rule: files under `dir` may not use any path that starts with a forbidden prefix.
 struct Rule {
@@ -218,6 +229,7 @@ enum Token {
     Close,
     Comma,
     Semi,
+    Star,
     Other,
 }
 
@@ -245,6 +257,7 @@ fn tokenize(source: &str) -> Vec<Token> {
             '}' => tokens.push(Token::Close),
             ',' => tokens.push(Token::Comma),
             ';' => tokens.push(Token::Semi),
+            '*' => tokens.push(Token::Star),
             c if c.is_whitespace() => {}
             _ => tokens.push(Token::Other),
         }
@@ -253,7 +266,8 @@ fn tokenize(source: &str) -> Vec<Token> {
     tokens
 }
 
-/// Collects every path in the source: plain paths (`a::b::c`) and expanded `use` trees.
+/// Collects every path in the source: plain paths (`a::b::c`) and expanded `use` trees, where
+/// a glob import ends in `*` (`a::b::*`).
 fn collect_paths(source: &str) -> Vec<String> {
     let tokens = tokenize(&strip_comments_and_strings(source));
     let mut paths = Vec::new();
@@ -266,6 +280,7 @@ fn collect_paths(source: &str) -> Vec<String> {
             while j < tokens.len() && tokens[j] != Token::Semi {
                 match &tokens[j] {
                     Token::Ident(name) => current.push(name.clone()),
+                    Token::Star => current.push("*".to_string()),
                     Token::PathSep => {}
                     Token::Open => {
                         let mut base = prefix.last().cloned().unwrap_or_default();
@@ -333,6 +348,31 @@ fn violations(source: &str, forbidden: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The ways to the local environment that `source`, a file of `src/acp/`, names: the names
+/// of [`ACP_FORBIDDEN_NAMES`], paths ending in [`ACP_FORBIDDEN_ENDS`], and glob imports from
+/// `crate::env` or of `EnvId`'s variants.
+fn acp_violations(source: &str) -> Vec<String> {
+    let mut found: Vec<String> = tokenize(&strip_comments_and_strings(source))
+        .into_iter()
+        .filter_map(|token| match token {
+            Token::Ident(name) if ACP_FORBIDDEN_NAMES.contains(&name.as_str()) => Some(name),
+            _ => None,
+        })
+        .collect();
+    for path in collect_paths(source) {
+        let ends = ACP_FORBIDDEN_ENDS
+            .iter()
+            .any(|end| path == *end || path.ends_with(&format!("::{end}")));
+        let glob = path.strip_suffix("::*").is_some_and(|base| {
+            base == "crate::env" || base == "EnvId" || base.ends_with("::EnvId")
+        });
+        if ends || glob {
+            found.push(path);
+        }
+    }
+    found
+}
+
 fn rust_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
@@ -364,6 +404,25 @@ fn source_tree_respects_layer_rules() {
     assert!(
         failures.is_empty(),
         "layer violations:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn the_acp_service_names_no_way_to_the_local_environment() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let files = rust_files(&root.join("src/acp"));
+    assert!(!files.is_empty(), "src/acp holds the ACP service");
+    let mut failures = Vec::new();
+    for file in files {
+        let source = fs::read_to_string(&file).expect("source files are readable UTF-8");
+        for found in acp_violations(&source) {
+            failures.push(format!("{}: names `{found}`", file.display()));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "agents never run in the local environment (plan agent-protection E8):\n{}",
         failures.join("\n")
     );
 }
@@ -426,6 +485,58 @@ mod scanner {
     fn allowed_paths_pass() {
         let src = "use std::fmt; use crate::core::text::Text; fn f(d: std::time::Duration) {}";
         assert!(violations(src, &core_forbidden()).is_empty());
+    }
+
+    #[test]
+    fn glob_imports_end_in_a_star_and_are_still_caught() {
+        let src = "use std::fs::*; use crate::{env::*, core::text};";
+        assert_eq!(collect_paths(src)[0], "std::fs::*");
+        assert_eq!(
+            violations(src, &core_forbidden()),
+            vec!["std::fs::*", "crate::env::*"]
+        );
+    }
+
+    #[test]
+    fn the_acp_check_catches_a_glob_import_from_env() {
+        assert_eq!(acp_violations("use crate::env::*;"), vec!["crate::env::*"]);
+        assert_eq!(
+            acp_violations("use crate::core::location::EnvId::*;"),
+            vec!["crate::core::location::EnvId::*"]
+        );
+    }
+
+    #[test]
+    fn the_acp_check_catches_the_local_id() {
+        let src = "fn f() { let a = EnvId::default(); let b = crate::env::EnvId::Local; }";
+        assert_eq!(
+            acp_violations(src),
+            vec!["EnvId::default", "crate::env::EnvId::Local"]
+        );
+        assert_eq!(
+            acp_violations("use crate::core::location::EnvId::{self, Local};"),
+            vec!["crate::core::location::EnvId::Local"]
+        );
+    }
+
+    #[test]
+    fn the_acp_check_catches_a_bare_local_environment() {
+        let src = "fn f() { let env = LocalEnv::new(); let r: &dyn EnvResolver = todo; }";
+        assert_eq!(acp_violations(src), vec!["LocalEnv", "EnvResolver"]);
+        assert_eq!(
+            acp_violations("use x::{EnvRegistry as R};"),
+            vec!["EnvRegistry"]
+        );
+    }
+
+    #[test]
+    fn the_acp_check_passes_agent_environments_and_ignores_comments() {
+        let src = r#"
+            // LocalEnv and EnvId::Local in a comment
+            use crate::env::{AgentEnvs, EnvHandle};
+            fn f(envs: &AgentEnvs) { let id = EnvId::Container(name); let s = "LocalEnv"; }
+        "#;
+        assert!(acp_violations(src).is_empty());
     }
 
     #[test]

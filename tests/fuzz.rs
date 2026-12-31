@@ -189,6 +189,15 @@ command = "claude-agent-acp"
 error_formats = ["gcc"]
 "#;
 
+const INSPECT: &[u8] = br#"[{"Id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","Name":"app","State":{"Running":true,"Pid":42},"Config":{"User":"vscode","WorkingDir":"/workspaces/app","Env":["HOME=/home/vscode"],"Labels":{"devcontainer.local_folder":"/home/me/app","devcontainer.config_file":"/home/me/app/.devcontainer/devcontainer.json","devcontainer.metadata":"[{\"remoteUser\":\"vscode\"}]"}},"HostConfig":{"Privileged":false,"PidMode":"","NetworkMode":"bridge","IpcMode":"private","SecurityOpt":["label=disable"],"Devices":null,"CapAdd":["SYS_PTRACE"]},"Mounts":[{"Type":"bind","Source":"/home/me/app","Destination":"/workspaces/app","RW":true},{"Type":"volume","Name":"cache","Source":"/var/lib/docker/volumes/cache/_data","Destination":"/cache","RW":true},{"Type":"tmpfs","Destination":"/tmp"}]}]"#;
+
+const VOLUME: &[u8] =
+    br#"[{"Name":"cache","Driver":"local","Options":{"type":"none","o":"bind","device":"/srv/cache"}}]"#;
+
+/// What a host prints for four probes when it shares the home and state directories.
+const PROBE: &[u8] = b"\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\
+fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\n\n";
+
 const DEVCONTAINER: &str = "\u{FEFF}// The project's container
 {
     \"name\": \"Rust \\\"stable\\\" é\", /* shown in the question */
@@ -254,6 +263,12 @@ fn the_seeds_are_valid() -> Result<(), Box<dyn std::error::Error>> {
     parse_blame(BLAME)?;
     serde_json::from_slice::<SavedState>(STATE)?;
     guru::lsp::jsonrpc::Message::parse(RPC)?;
+    let (id, device) =
+        guru::env::read_engine_reports(std::str::from_utf8(INSPECT)?, std::str::from_utf8(VOLUME)?);
+    assert!(id.is_some(), "the inspect seed is accepted");
+    assert_eq!(device, Some(Some("/srv/cache".into())));
+    let lines = guru::core::agent::placement::parse_probe_output(PROBE, 4)?;
+    assert_eq!(lines.iter().filter(|l| l.is_empty()).count(), 2);
     let (_, errors) = guru::config::parse(std::str::from_utf8(CONFIG)?, "config.toml");
     assert_eq!(errors, []);
     let name = parse_config_name(DEVCONTAINER)?;
@@ -453,6 +468,47 @@ proptest! {
         let mut again = state.clone();
         again.merge(&read, 100);
         let _ = serde_json::to_vec(&again);
+    }
+
+    /// A container engine's `inspect` and `volume inspect` output (plan agent-protection
+    /// §5.7): never a panic, an accepted container always has a valid id, and a volume that
+    /// counts as a mount always names an absolute path.
+    #[test]
+    fn fuzz_container_inspect(
+        inspect in prop_oneof![bytes(100), damaged(INSPECT.to_vec(), 12)],
+        volume in prop_oneof![bytes(60), damaged(VOLUME.to_vec(), 8)],
+    ) {
+        let (id, device) = guru::env::read_engine_reports(
+            &String::from_utf8_lossy(&inspect),
+            &String::from_utf8_lossy(&volume),
+        );
+        if let Some(id) = id {
+            prop_assert_eq!(id.len(), 64);
+            prop_assert!(id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        }
+        if let Some(Some(device)) = device {
+            prop_assert!(device.is_absolute());
+        }
+    }
+
+    /// The output of an SSH host's probe (plan agent-protection §5.6), which the host
+    /// prints: never a panic, and an accepted output has one line for each probe, none longer
+    /// than a token, and is no longer than the tokens and their line breaks.
+    #[test]
+    fn fuzz_probe_output(
+        output in prop_oneof![
+            bytes(300),
+            damaged(PROBE.to_vec(), 8),
+            text_of("0123456789abcdef\n", 270).prop_map(String::into_bytes),
+        ],
+        probes in 1usize..6,
+    ) {
+        use guru::core::agent::placement::{TOKEN_LEN, parse_probe_output};
+        if let Ok(lines) = parse_probe_output(&output, probes) {
+            prop_assert_eq!(lines.len(), probes);
+            prop_assert!(output.len() <= (TOKEN_LEN + 1) * probes);
+            prop_assert!(lines.iter().all(|line| !line.contains('\n')));
+        }
     }
 
     /// JSON-RPC messages from language servers and agents.

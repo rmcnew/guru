@@ -99,7 +99,18 @@ command for that host through it, with SFTP for files: one login per host and se
   file too) or a command runs there.
 - guru stops its connection masters when it exits; after a crash, they end within a minute.
   Their sockets are in a private directory in `$XDG_RUNTIME_DIR/guru`, or else
-  `$XDG_STATE_HOME/guru/run`.
+  `$XDG_STATE_HOME/guru/run`. A socket's name carries the version of the options guru starts
+  masters with, so a master started by an older guru, with other options, is never used.
+- **Nothing is forwarded.** Every `ssh` guru runs turns off agent forwarding, X11
+  forwarding, tunnels, and port forwardings (`ForwardAgent=no`, `ForwardX11=no`,
+  `ForwardX11Trusted=no`, `Tunnel=no`, `ClearAllForwardings=yes`), whatever
+  `~/.ssh/config` says: programs on the host, an agent among them, cannot use your SSH keys
+  or reach this machine through guru's connection. A command run with `:!` on the host has no
+  forwarded SSH agent either. {#remote-forwarding}
+- Before an agent starts on a host, guru checks that the host is not this machine and does not
+  share your home directory or guru's directories with it: it makes small private files there
+  and asks the host to read them ([agent-host-check](#)). For agents, use an account of their
+  own on the host, which holds only what they need.
 
 ### Containers {#remote-container}
 
@@ -129,7 +140,10 @@ guru drives the container engine's command-line program: `podman` by default, or
   shell (a "distroless" image), only files in verified bind mounts can be used, and other
   paths fail with a message that says so.
 - **Commands** run with the engine's `exec`, as the devcontainer's `remoteUser` when the
-  container has one, else the container's user.
+  container has one, else the container's user. Once guru has connected, every command names
+  the container by the id the engine reported, not by its name: a container removed and made
+  again under the same name disconnects (`the container was removed or made again`), and the
+  next operation connects to the new one and checks it again.
 
 #### `:Cont[ainer] attach [name]` {#:Container} {#:Cont} {#:Container-attach}
 

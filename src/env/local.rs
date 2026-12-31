@@ -79,6 +79,14 @@ impl Environment for LocalEnv {
         EnvId::Local
     }
 
+    /// The machine guru runs on, which the core always refuses (plan agent-protection §5.4).
+    fn agent_host_facts<'a>(
+        &'a self,
+        _local: &'a crate::core::agent::placement::LocalDirs,
+    ) -> BoxFuture<'a, Result<crate::core::agent::placement::HostFacts, EnvError>> {
+        Box::pin(async { Ok(crate::core::agent::placement::HostFacts::Local) })
+    }
+
     fn read_stream<'a>(&'a self, path: &'a EnvPath) -> BoxFuture<'a, Result<ByteStream, EnvError>> {
         async move {
             let local = path.to_local();

@@ -17,7 +17,9 @@ use guru::core::keymap::{
 use guru::core::options::{OptionContext, OptionId, OptionStore};
 use guru::core::search::SearchTexts;
 use guru::core::text::{ByteIdx, CharIdx, Edit, LineIdx, Text, TextError, Transaction};
-use guru::env::{CommandSpec, EnvErrorKind, EnvHandle, EnvPath, LocalEnv};
+use guru::env::{
+    AgentEnvs, CommandSpec, EnvErrorKind, EnvHandle, EnvId, EnvPath, EnvResolver, LocalEnv,
+};
 use guru::persist::format::{FormatError, encode_record};
 use tracing::subscriber::DefaultGuard;
 
@@ -310,6 +312,224 @@ fn devcontainer_paths_outside_the_project_are_refused_and_logged()
         None
     );
     log.take_violation("workspace_in_container");
+    Ok(())
+}
+
+/// A resolver with a bug below the core: it gives the local machine for every environment.
+#[derive(Debug)]
+struct LocalForAll;
+
+impl EnvResolver for LocalForAll {
+    fn resolve(&self, _: EnvId) -> Option<EnvHandle> {
+        Some(EnvHandle::new(Arc::new(LocalEnv::new())))
+    }
+}
+
+fn agent_host() -> Result<guru::core::agent::placement::AgentHost, Box<dyn std::error::Error>> {
+    Ok("ssh://build-01".parse::<EnvId>()?.try_into()?)
+}
+
+/// Plan agent-protection E3: an agent's environment is never the local one.
+#[test]
+fn a_local_environment_for_an_agent_is_refused_and_logged() -> Result<(), Box<dyn std::error::Error>>
+{
+    let log = Captured::default();
+    let _guard = log.install();
+    let envs = AgentEnvs::new(Arc::new(LocalForAll));
+    assert!(envs.resolve(&agent_host()?).is_none());
+    log.take_violation("AgentEnvs::resolve");
+    Ok(())
+}
+
+/// Plan agent-protection E3 and E5: the ACP service starts nothing in the local environment.
+#[tokio::test]
+async fn a_local_environment_given_to_the_acp_service_is_refused_and_logged()
+-> Result<(), Box<dyn std::error::Error>> {
+    use guru::core::agent::config::AgentConfig;
+    use guru::core::agent::protocol::{AgentCommand, AgentEvent, SessionId, StartRequest};
+    use guru::core::event::ServiceMessage;
+
+    let log = Captured::default();
+    let _guard = log.install();
+    let dir = tempfile::tempdir()?;
+    let marker = dir.path().join("started");
+    let script = format!("touch '{}'", marker.display());
+    let config = AgentConfig::new("fake", "sh", &["-c", &script]);
+    let (tx, mut events) = tokio::sync::mpsc::channel(16);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (service, task) = guru::acp::AcpService::start(
+        AgentEnvs::new(Arc::new(LocalForAll)),
+        guru::core::agent::placement::LocalDirs::default(),
+        tx,
+        cancel.clone(),
+    );
+    let start = StartRequest {
+        config: Arc::new(config),
+        env: agent_host()?,
+        root: EnvPath::from_local(dir.path())?,
+        resume: None,
+        acknowledged: None,
+    };
+    let sent = service.send(AgentCommand::Start {
+        session: SessionId(1),
+        start: Box::new(start),
+    });
+    assert!(sent.is_ok(), "the service takes the command");
+    let error = loop {
+        let message = tokio::time::timeout(std::time::Duration::from_secs(30), events.recv())
+            .await?
+            .ok_or("the service ended")?;
+        if let ServiceMessage::Agent(event) = message
+            && let AgentEvent::StartFailed { error, .. } = *event
+        {
+            break error;
+        }
+    };
+    assert!(
+        error.ends_with(": the agent's environment is not available"),
+        "{error}"
+    );
+    assert!(!marker.exists(), "the agent's program never ran");
+    log.take_violation("AgentEnvs::resolve");
+    cancel.cancel();
+    task.await?;
+    Ok(())
+}
+
+/// Plan agent-protection E7: an agent's sign-in never runs in the local environment.
+#[test]
+fn a_local_agent_sign_in_is_refused_and_logged() -> Result<(), Box<dyn std::error::Error>> {
+    use guru::core::event::{ShellJob, ShellMode, ShellOrigin, check_shell_job};
+
+    let log = Captured::default();
+    let _guard = log.install();
+    let job = ShellJob {
+        id: 1,
+        env: EnvId::Local,
+        cwd: None,
+        shell: "sh".into(),
+        command: Some("agent --login".into()),
+        mode: ShellMode::Terminal { prompt: true },
+        environment: Vec::new(),
+        origin: ShellOrigin::AgentSignIn(agent_host()?),
+    };
+    assert_eq!(
+        check_shell_job(&job),
+        Err("guru: an agent's sign-in runs only where the agent runs".to_string())
+    );
+    log.take_violation("check_shell_job");
+    Ok(())
+}
+
+/// An environment with a bug: it claims to be a container but reports the local machine's
+/// facts.
+#[derive(Debug)]
+struct ClaimsContainer(LocalEnv);
+
+impl guru::env::Environment for ClaimsContainer {
+    fn id(&self) -> EnvId {
+        "container://claimed"
+            .parse()
+            .unwrap_or_else(|_| self.0.id())
+    }
+
+    fn read_stream<'a>(
+        &'a self,
+        path: &'a EnvPath,
+    ) -> futures::future::BoxFuture<'a, Result<guru::env::ByteStream, guru::env::EnvError>> {
+        self.0.read_stream(path)
+    }
+
+    fn stat<'a>(
+        &'a self,
+        path: &'a EnvPath,
+    ) -> futures::future::BoxFuture<'a, Result<guru::env::FileStat, guru::env::EnvError>> {
+        self.0.stat(path)
+    }
+
+    fn read_dir<'a>(
+        &'a self,
+        path: &'a EnvPath,
+    ) -> futures::future::BoxFuture<'a, Result<Vec<guru::env::DirEntry>, guru::env::EnvError>> {
+        self.0.read_dir(path)
+    }
+
+    fn create_dir<'a>(
+        &'a self,
+        path: &'a EnvPath,
+    ) -> futures::future::BoxFuture<'a, Result<(), guru::env::EnvError>> {
+        self.0.create_dir(path)
+    }
+
+    fn rename<'a>(
+        &'a self,
+        from: &'a EnvPath,
+        to: &'a EnvPath,
+    ) -> futures::future::BoxFuture<'a, Result<(), guru::env::EnvError>> {
+        self.0.rename(from, to)
+    }
+
+    fn remove<'a>(
+        &'a self,
+        path: &'a EnvPath,
+        kind: guru::env::RemoveKind,
+    ) -> futures::future::BoxFuture<'a, Result<(), guru::env::EnvError>> {
+        self.0.remove(path, kind)
+    }
+
+    fn write_stream<'a>(
+        &'a self,
+        path: &'a EnvPath,
+        data: guru::env::ByteStream,
+        options: &'a guru::env::WriteOptions,
+    ) -> futures::future::BoxFuture<'a, Result<guru::env::WriteReport, guru::env::EnvError>> {
+        self.0.write_stream(path, data, options)
+    }
+
+    fn canonicalize<'a>(
+        &'a self,
+        path: &'a EnvPath,
+    ) -> futures::future::BoxFuture<'a, Result<EnvPath, guru::env::EnvError>> {
+        self.0.canonicalize(path)
+    }
+
+    fn spawn<'a>(
+        &'a self,
+        command: &'a CommandSpec,
+    ) -> futures::future::BoxFuture<'a, Result<guru::env::Child, guru::env::EnvError>> {
+        self.0.spawn(command)
+    }
+
+    fn agent_host_facts<'a>(
+        &'a self,
+        local: &'a guru::core::agent::placement::LocalDirs,
+    ) -> futures::future::BoxFuture<
+        'a,
+        Result<guru::core::agent::placement::HostFacts, guru::env::EnvError>,
+    > {
+        self.0.agent_host_facts(local)
+    }
+}
+
+/// Plan agent-protection §5.4: an environment that reports another kind's facts fails the
+/// host check instead of having them assessed.
+#[tokio::test]
+async fn facts_of_another_kind_fail_the_host_check_and_are_logged()
+-> Result<(), Box<dyn std::error::Error>> {
+    use guru::core::agent::placement::LocalDirs;
+    use guru::env::EnvOp;
+
+    let log = Captured::default();
+    let _guard = log.install();
+    let env = EnvHandle::new(Arc::new(ClaimsContainer(LocalEnv::new())));
+    assert!(!env.id().is_local());
+    let error = env
+        .agent_host_facts(&LocalDirs::default())
+        .await
+        .err()
+        .ok_or("the facts were accepted")?;
+    assert_eq!(error.op(), EnvOp::HostCheck);
+    log.take_violation("EnvHandle::agent_host_facts");
     Ok(())
 }
 

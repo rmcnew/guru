@@ -293,6 +293,7 @@ pub async fn run(args: Args) -> Result<ExitCode, crate::Error> {
     let paths: Vec<&Path> = args.paths().collect();
     let files = file_locations(&paths).await?;
     let remote = remote_setup(&dirs, &env, &config.remote).await;
+    let local_dirs = agent_local_dirs(&dirs, &env, remote.as_ref()).await;
     let test_hooks = cfg!(feature = "test-util")
         && env
             .var_os("GURU_TEST_HOOKS")
@@ -387,6 +388,7 @@ pub async fn run(args: Args) -> Result<ExitCode, crate::Error> {
     let services = Services {
         envs: registry,
         remote,
+        local_dirs,
         files: service_config,
         persist: persist_config,
         recovery,
@@ -605,6 +607,8 @@ struct Services {
     /// How remote environments are reached, if a private directory for their sockets could
     /// be made.
     remote: Option<RemoteSetup>,
+    /// This machine's directories, for agents' host checks.
+    local_dirs: crate::core::agent::placement::LocalDirs,
     files: files::ServiceConfig,
     persist: PersistConfig,
     recovery: RecoveryRegistry,
@@ -624,6 +628,7 @@ async fn run_editor(
     let Services {
         envs: registry,
         remote,
+        local_dirs,
         files: service_config,
         persist: persist_config,
         recovery,
@@ -693,7 +698,8 @@ async fn run_editor(
         cancel.child_token(),
     );
     let (acp_service, acp_task) = crate::acp::AcpService::start(
-        Arc::new(registry.clone()),
+        crate::env::AgentEnvs::new(Arc::new(registry.clone())),
+        local_dirs,
         service_tx.clone(),
         cancel.child_token(),
     );
@@ -910,6 +916,39 @@ async fn remote_setup(
     }
     tracing::warn!("no private directory for remote connections; they cannot be used");
     None
+}
+
+/// This machine's directories for agents' host checks (plan agent-protection §5.4), resolved
+/// off the async threads.
+async fn agent_local_dirs(
+    dirs: &paths::Dirs,
+    env: &impl EnvLookup,
+    remote: Option<&RemoteSetup>,
+) -> crate::core::agent::placement::LocalDirs {
+    let run = remote.and_then(|setup| setup.socket.parent());
+    let control = remote.map(|setup| setup.settings.ssh.control_dir.as_path());
+    let euid = rustix::process::geteuid().as_raw();
+    let local = paths::local_dirs(dirs, env, run, control, euid);
+    let fallback = local.clone();
+    tokio::task::spawn_blocking(move || {
+        let local = paths::resolve_local_dirs(local);
+        remove_stale_probes(&local);
+        local
+    })
+    .await
+    .unwrap_or(fallback)
+}
+
+/// Removes the probe files of agents' host checks that a crash left in guru's directories
+/// (plan agent-protection §5.6): only the user's own regular files, older than an hour, so
+/// that the probe of another guru running now keeps its files. It blocks.
+fn remove_stale_probes(local: &crate::core::agent::placement::LocalDirs) {
+    let dirs = [&local.control, &local.home, &local.state, &local.config];
+    for dir in dirs.into_iter().flatten() {
+        if let Ok(removed @ 1..) = crate::env::remove_stale_probes(dir, crate::env::STALE_AFTER) {
+            tracing::info!(dir = %dir.display(), removed, "removed probe files left by a crash");
+        }
+    }
 }
 
 /// What starting remote environments gives the event loop.

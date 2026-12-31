@@ -18,6 +18,6 @@ fn main() {}                                              |## You (1)
 ~                                                         |~                                        
 ~                                                         |~                                        
 ~                                                         |~                                        
- main.rs            rust  utf-8[unix]  1,1            All   Prompt (<CR> sends)  1,0-1          All 
+ container://test main.rs        rust  1,1            All   Prompt (<CR> sends)  1,0-1          All 
                                                                                                     
 cursor: 59,10

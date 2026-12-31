@@ -12,6 +12,13 @@
 //! before the core sees them (design G20), reads files that no buffer holds, and runs the
 //! commands of the agent's terminals once the core has allowed them, answering the agent's
 //! questions about them itself.
+//!
+//! Before an agent's process starts, its start task checks the host (plan agent-protection
+//! §5.4, §5.8): it gathers the environment's facts and assesses them with
+//! `placement::assess`, off the manager's loop and cancelled by the session's kill token. A
+//! refused host starts nothing; a container whose isolation is weakened is asked about, with
+//! [`AgentEvent::HostQuestion`], and starts only after a `Start` that acknowledges what was
+//! found for that container's id.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -34,14 +41,17 @@ use super::convert;
 use super::place::{normalize, place};
 use super::transport::{frame, read_line};
 use crate::core::agent::config::{AgentConfig, LOG_LIMIT};
+use crate::core::agent::placement::{
+    AgentHost, Assessment, CheckFailure, Finding, LocalDirs, PlacementError, assess,
+};
 use crate::core::agent::protocol::{
     AgentCommand, AgentEvent, AgentInfo, AgentMode, AgentRequest, Reply, RequestId, SessionId,
     StartRequest, StopReason, TerminalSpec, select_lines,
 };
 use crate::core::event::ServiceMessage;
-use crate::core::location::{EnvId, EnvPath};
+use crate::core::location::EnvPath;
 use crate::env::{
-    ChildOutput, ChildStdin, CommandSpec, EnvErrorKind, EnvHandle, EnvResolver, ProcessGroup,
+    AgentEnvs, ChildOutput, ChildStdin, CommandSpec, EnvErrorKind, EnvHandle, ProcessGroup,
     ProcessStatus, StdioSpec,
 };
 use crate::lsp::jsonrpc::{INVALID_PARAMS, METHOD_NOT_FOUND, Message, ResponseError};
@@ -88,9 +98,14 @@ pub struct AcpService {
 
 impl AcpService {
     /// Starts the service; it stops when `cancel` fires, after it has stopped its agents.
+    ///
+    /// Agents, their commands, and the files they read are reached only through `envs`, which
+    /// never gives the local machine (plan agent-protection E3). `local` holds this machine's
+    /// directories and host-control sockets, which an agent's host must not reach (§5.4).
     #[must_use]
     pub fn start(
-        envs: Arc<dyn EnvResolver>,
+        envs: AgentEnvs,
+        local: LocalDirs,
         services: mpsc::Sender<ServiceMessage>,
         cancel: CancellationToken,
     ) -> (Self, tokio::task::JoinHandle<()>) {
@@ -98,6 +113,7 @@ impl AcpService {
         let (internal_tx, internal_rx) = mpsc::channel(COMMAND_QUEUE);
         let manager = Manager {
             envs,
+            local: Arc::new(local),
             services,
             internal_tx,
             internal_rx,
@@ -214,8 +230,8 @@ fn decode(carry: &mut Vec<u8>, data: &[u8]) -> String {
 /// Where an agent is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// Its process is being started.
-    Spawning,
+    /// Its host is being checked (plan agent-protection §5.8), then its process started.
+    Checking,
     /// It was asked `initialize`.
     Initializing,
     /// Its session is being opened.
@@ -263,7 +279,7 @@ impl Terminal {
 #[derive(Debug)]
 struct Agent {
     config: Arc<AgentConfig>,
-    env: EnvId,
+    env: AgentHost,
     root: EnvPath,
     resume: Option<String>,
     generation: u64,
@@ -296,7 +312,7 @@ impl Agent {
             root: normalize(&start.root),
             resume: start.resume.clone(),
             generation,
-            phase: Phase::Spawning,
+            phase: Phase::Checking,
             writer: None,
             kill: None,
             stalled: std::sync::atomic::AtomicBool::new(false),
@@ -375,6 +391,15 @@ enum Internal {
         session: SessionId,
         generation: u64,
         error: String,
+        /// Lines for the transcript below the error.
+        details: Vec<String>,
+    },
+    /// The host check found what the user is asked about (plan agent-protection §5.8).
+    HostQuestion {
+        session: SessionId,
+        generation: u64,
+        container_id: String,
+        findings: Vec<Finding>,
     },
     Message {
         session: SessionId,
@@ -448,7 +473,9 @@ struct Timer {
 }
 
 struct Manager {
-    envs: Arc<dyn EnvResolver>,
+    envs: AgentEnvs,
+    /// This machine's directories, for the host check.
+    local: Arc<LocalDirs>,
     services: mpsc::Sender<ServiceMessage>,
     internal_tx: mpsc::Sender<Internal>,
     internal_rx: mpsc::Receiver<Internal>,
@@ -527,7 +554,7 @@ impl Manager {
 
     fn env_of(&self, session: SessionId) -> Option<EnvHandle> {
         let agent = self.agents.get(&session)?;
-        self.envs.resolve(agent.env.clone())
+        self.envs.resolve(&agent.env)
     }
 
     async fn command(&mut self, command: AgentCommand) {
@@ -721,25 +748,56 @@ impl Manager {
         }
         self.generation += 1;
         let generation = self.generation;
-        let agent = Agent::new(start, generation);
+        let mut agent = Agent::new(start, generation);
+        // The kill token exists from the start, so that `:Agent stop` ends the host check too.
+        let kill = CancellationToken::new();
+        agent.kill = Some(kill.clone());
         let config = Arc::clone(&agent.config);
         let root = agent.root.clone();
-        let env_id = agent.env.clone();
+        let host = agent.env.clone();
         self.agents.insert(session, agent);
-        let envs = Arc::clone(&self.envs);
+        let envs = self.envs.clone();
+        let local = Arc::clone(&self.local);
+        let acknowledged = start.acknowledged.clone();
         let internal = self.internal_tx.clone();
         self.tasks.spawn(async move {
-            let Some(env) = envs.resolve(env_id) else {
-                let _ = internal
-                    .send(Internal::SpawnFailed {
+            let checked = tokio::select! {
+                biased;
+                () = kill.cancelled() => None,
+                checked = check_host(&envs, &host, &local, acknowledged.as_ref()) => Some(checked),
+            };
+            let event = match checked {
+                None => Internal::Exited {
+                    session,
+                    generation,
+                    status: "killed".into(),
+                },
+                Some(Ok(env)) => {
+                    let run = Run {
                         session,
                         generation,
-                        error: "the project's environment is not available".into(),
-                    })
-                    .await;
-                return;
+                        kill,
+                    };
+                    run_agent(&env, &config, root, run, internal).await;
+                    return;
+                }
+                Some(Err(Checked::Refused(error))) => Internal::SpawnFailed {
+                    session,
+                    generation,
+                    details: error.details(),
+                    error: error.to_string(),
+                },
+                Some(Err(Checked::Ask {
+                    container_id,
+                    findings,
+                })) => Internal::HostQuestion {
+                    session,
+                    generation,
+                    container_id,
+                    findings,
+                },
             };
-            run_agent(&env, &config, root, session, generation, internal).await;
+            let _ = internal.send(event).await;
         });
     }
 
@@ -833,6 +891,7 @@ impl Manager {
         self.emit(AgentEvent::StartFailed {
             session,
             error: error.to_string(),
+            details: Vec::new(),
         })
         .await;
     }
@@ -961,13 +1020,46 @@ impl Manager {
                 session,
                 generation,
                 error,
+                details,
             } => {
                 let Some(agent) = self.current(session, generation) else {
                     return;
                 };
                 agent.phase = Phase::Down;
+                agent.kill = None;
                 agent.failure = Some(error.clone());
-                self.emit(AgentEvent::StartFailed { session, error }).await;
+                self.emit(AgentEvent::StartFailed {
+                    session,
+                    error,
+                    details,
+                })
+                .await;
+            }
+            Internal::HostQuestion {
+                session,
+                generation,
+                container_id,
+                findings,
+            } => {
+                let Some(agent) = self.current(session, generation) else {
+                    return;
+                };
+                if agent.stopping {
+                    // Stopped as the check ended: it ends as a stopped run does.
+                    self.exited(session, generation, "killed".into()).await;
+                    return;
+                }
+                // Down, so that the `Start` of "Start anyway" is accepted.
+                agent.phase = Phase::Down;
+                agent.kill = None;
+                let host = agent.env.clone();
+                self.emit(AgentEvent::HostQuestion {
+                    session,
+                    host,
+                    container_id,
+                    findings,
+                })
+                .await;
             }
             Internal::Message {
                 session,
@@ -1200,7 +1292,12 @@ impl Manager {
         }
         if failed_start && was != Phase::Down {
             let error = format!("the agent {status} before its session opened");
-            self.emit(AgentEvent::StartFailed { session, error }).await;
+            self.emit(AgentEvent::StartFailed {
+                session,
+                error,
+                details: Vec::new(),
+            })
+            .await;
         }
         self.emit(AgentEvent::Exited {
             session,
@@ -1812,15 +1909,111 @@ pub(super) async fn read_lines(
     Err(error(INTERNAL_ERROR, format!("cannot read {path}")))
 }
 
+/// A run of an agent: its session, the run's generation, and its kill token.
+struct Run {
+    session: SessionId,
+    generation: u64,
+    kill: CancellationToken,
+}
+
+/// Why the host check did not allow the agent.
+enum Checked {
+    /// It may not start there.
+    Refused(PlacementError),
+    /// The user is asked first.
+    Ask {
+        container_id: String,
+        findings: Vec<Finding>,
+    },
+}
+
+/// Checks the agent's host (plan agent-protection §5.4): resolves it, gathers its facts, and
+/// assesses them with the user's acknowledgement. Gives the environment if the agent may
+/// start; a check that cannot run refuses ([`PlacementError::Unchecked`]).
+async fn check_host(
+    envs: &AgentEnvs,
+    host: &AgentHost,
+    local: &LocalDirs,
+    acknowledged: Option<&crate::core::agent::placement::Acknowledged>,
+) -> Result<EnvHandle, Checked> {
+    let unchecked = |cause: CheckFailure| {
+        Checked::Refused(PlacementError::Unchecked {
+            host: host.clone(),
+            cause,
+        })
+    };
+    let env = envs.resolve(host).ok_or_else(|| {
+        unchecked(CheckFailure::Env(
+            "the agent's environment is not available".into(),
+        ))
+    })?;
+    let facts = env.agent_host_facts(local).await.map_err(|error| {
+        unchecked(
+            error
+                .check_failure()
+                .cloned()
+                .unwrap_or_else(|| CheckFailure::Env(error.to_string())),
+        )
+    })?;
+    match assess(&facts, local, acknowledged) {
+        Assessment::Allowed => Ok(env),
+        Assessment::Refused(error) => Err(Checked::Refused(error)),
+        Assessment::Ask(findings) => {
+            let container_id = match &facts {
+                crate::core::agent::placement::HostFacts::Container(container) => {
+                    container.id.clone()
+                }
+                _ => String::new(),
+            };
+            Err(Checked::Ask {
+                container_id,
+                findings,
+            })
+        }
+    }
+}
+
 /// Runs an agent's process until it exits or is killed, reporting to the manager.
+///
+/// # Panics
+///
+/// Panics in debug and test builds if `env` is the local environment (contract violation):
+/// agents never run there (plan agent-protection E5).
 async fn run_agent(
     env: &EnvHandle,
     config: &AgentConfig,
     root: EnvPath,
-    session: SessionId,
-    generation: u64,
+    run: Run,
     internal: mpsc::Sender<Internal>,
 ) {
+    let Run {
+        session,
+        generation,
+        kill,
+    } = run;
+    crate::env::check_agent_env(env);
+    if crate::env::caught_local("run_agent", env) {
+        let _ = internal
+            .send(Internal::SpawnFailed {
+                session,
+                generation,
+                error: "the agent's environment is not available".into(),
+                details: Vec::new(),
+            })
+            .await;
+        return;
+    }
+    if kill.is_cancelled() {
+        let status = "killed".to_string();
+        let _ = internal
+            .send(Internal::Exited {
+                session,
+                generation,
+                status,
+            })
+            .await;
+        return;
+    }
     let mut spec = CommandSpec::new(&config.command)
         .args(&config.args)
         .current_dir(root)
@@ -1847,6 +2040,7 @@ async fn run_agent(
                     session,
                     generation,
                     error,
+                    details: Vec::new(),
                 })
                 .await;
             return;
@@ -1859,7 +2053,6 @@ async fn run_agent(
         return;
     };
     let (writer, queue) = mpsc::channel(WRITE_QUEUE);
-    let kill = CancellationToken::new();
     let killed = kill.clone();
     let spawned = Internal::Spawned {
         session,
@@ -2087,9 +2280,15 @@ mod tests {
         // agent waited for among them, and the agent waited for good.
         let start = StartRequest {
             config: Arc::new(AgentConfig::new("fake", "fake-agent", &["acp"])),
-            env: EnvId::Local,
+            env: AgentHost::try_from(
+                crate::testing::TEST_AGENT_ENV
+                    .parse::<crate::core::location::EnvId>()
+                    .expect("an id"),
+            )
+            .expect("an agent host"),
             root: EnvPath::new("/p").expect("absolute"),
             resume: None,
+            acknowledged: None,
         };
         let mut agent = Agent::new(&start, 1);
         let (writer, _queue) = mpsc::channel(1);
