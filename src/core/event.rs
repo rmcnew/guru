@@ -464,6 +464,15 @@ pub enum ServiceMessage {
     Agent(Box<crate::core::agent::protocol::AgentEvent>),
     /// The answer to [`Effect::FindProjectConfig`]: the project configuration found, if any.
     ProjectConfigFound(Option<Box<crate::core::trust::ProjectConfigFile>>),
+    /// The answer to [`Effect::FindDevcontainer`]: the devcontainer project found, none, or
+    /// why the search failed.
+    DevcontainerFound {
+        /// The directory the search began in, as the effect named it.
+        dir: EnvPath,
+        /// The project, with canonical paths; `None` if there is none; or the error that ended
+        /// the search.
+        result: Result<Option<Box<crate::core::devcontainer::DevcontainerProject>>, String>,
+    },
     /// The answer to [`Effect::ReadApprovedConfig`]: the copy's text, or why it could not be
     /// read.
     ApprovedConfigRead {
@@ -1065,6 +1074,12 @@ pub enum Effect {
     /// Look for a project configuration (`.guru/config.toml`) at or above `dir`; the answer
     /// is [`ServiceMessage::ProjectConfigFound`].
     FindProjectConfig {
+        /// Where to start looking.
+        dir: EnvPath,
+    },
+    /// Look for a devcontainer configuration at or above `dir`, a local directory, in the
+    /// user's own directories; the answer is [`ServiceMessage::DevcontainerFound`].
+    FindDevcontainer {
         /// Where to start looking.
         dir: EnvPath,
     },

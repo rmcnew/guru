@@ -269,6 +269,7 @@ fn stat_of(meta: &std::fs::Metadata, writable: bool) -> FileStat {
         modified: meta.modified().ok(),
         mode,
         read_only: super::local::is_read_only(mode, writable),
+        owner: Some(meta.uid()),
     }
 }
 

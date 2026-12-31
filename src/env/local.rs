@@ -1,7 +1,7 @@
 //! The local machine as an [`Environment`] (design §10.2).
 
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
 
@@ -125,6 +125,7 @@ impl Environment for LocalEnv {
                 modified: meta.modified().ok(),
                 mode,
                 read_only: is_read_only(mode, writable),
+                owner: Some(meta.uid()),
             })
         }
         .boxed()
@@ -336,6 +337,27 @@ mod tests {
         assert!(is_read_only(0o444, true));
         // Write bits for someone else only (finding M0-1.6): read-only.
         assert!(is_read_only(0o644, false));
+    }
+
+    #[tokio::test]
+    async fn stat_reports_the_owner() {
+        // Plan feature-devcontainer-detection §5.7: devcontainer discovery reads it.
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let file = dir.path().join("f");
+        std::fs::write(&file, "x").expect("a file");
+        let uid = rustix::process::geteuid().as_raw();
+        let env = LocalEnv::new();
+        for path in [dir.path(), file.as_path()] {
+            let path = EnvPath::from_local(path).expect("an absolute path");
+            let stat = env.stat(&path).await.expect("stat");
+            assert_eq!(stat.owner, Some(uid), "{path}");
+        }
+        // `/` belongs to root.
+        let root = env
+            .stat(&EnvPath::new("/").expect("absolute"))
+            .await
+            .expect("stat");
+        assert_eq!(root.owner, Some(0));
     }
 
     /// Review M6 H-1: the Git service keeps variables such as `GIT_DIR` from `git`.

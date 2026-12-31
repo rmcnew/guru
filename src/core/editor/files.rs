@@ -190,6 +190,9 @@ pub(super) enum PromptPurpose {
     },
     /// An agent's request, or a question about an agent's work (design §16.5).
     Agent(Box<super::agent::Question>),
+    /// Whether to start the devcontainer found (plan `feature-devcontainer-detection`): do
+    /// nothing, or start it.
+    Devcontainer,
 }
 
 impl Editor {
@@ -250,6 +253,7 @@ impl Editor {
                 self.lsp_message_answered(key, id, actions, picked);
             }
             PromptPurpose::Agent(question) => self.agent_answered(*question, picked),
+            PromptPurpose::Devcontainer => self.devcontainer_answered(picked),
         }
     }
 

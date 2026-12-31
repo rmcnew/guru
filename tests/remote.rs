@@ -1,14 +1,15 @@
 //! Remote environments against real programs (plan M7.2, M7.4, M7.6, A8): an `sshd` started
 //! by the test on a free local port, with its own host key, user key, `known_hosts`, and
-//! `ssh_config`, and containers run with Podman.
+//! `ssh_config`, containers run with Podman, and devcontainers started with the Dev Containers
+//! CLI, from `:Container up` and from the devcontainer offer.
 //!
-//! These tests need `sshd`, `ssh`, `ssh-keygen`, and `podman` (with the `alpine` and
-//! `registry.k8s.io/pause` images, pulled when missing), so they are ignored by default; the
-//! `remote` CI job and the devcontainer run them with
+//! These tests need `sshd`, `ssh`, `ssh-keygen`, `podman` (with the `alpine` and
+//! `registry.k8s.io/pause` images, pulled when missing), and `devcontainer`, so they are
+//! ignored by default; the `remote` CI job and the devcontainer run them with
 //! `cargo test --all-features --test remote -- --ignored`.
 
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1176,5 +1177,486 @@ async fn container_up_starts_a_devcontainer_and_reports_its_workspace() -> TestR
     let stat = env.stat(&EnvPath::new(folder.as_str())?).await?;
     assert_eq!(stat.kind, guru::env::FileKind::Directory);
     cancel.cancel();
+    Ok(())
+}
+
+// -------------------------------------------------------------------------------------------
+// Devcontainer detection (plan feature-devcontainer-detection §5.4, §8 P4): the editor core
+// with the real file, picker, and remote services, Podman, and the Dev Containers CLI. These
+// pin the CLI's rule for finding a project's container.
+// -------------------------------------------------------------------------------------------
+
+/// How long a start may take: the first one pulls the image.
+const START_TIMEOUT: Duration = Duration::from_secs(900);
+/// How long anything else may take.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+const ALPINE: &str = "docker.io/library/alpine:3.20";
+
+/// Removes every container the Dev Containers CLI made for a folder, however the test ends.
+struct RemovedFor(PathBuf);
+
+impl Drop for RemovedFor {
+    fn drop(&mut self) {
+        let Ok(out) = Command::new("podman")
+            .args(["ps", "-aq", "--filter"])
+            .arg(format!(
+                "label=devcontainer.local_folder={}",
+                self.0.display()
+            ))
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return;
+        };
+        for id in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+            let _ = Command::new("podman")
+                .args(["rm", "-f", "-t", "0", "--", id])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// What the engine reports about `container` through the Go template `format`.
+fn inspect(container: &str, format: &str) -> Result<String, Box<dyn Error>> {
+    Ok(
+        run(Command::new("podman").args(["inspect", "--format", format, "--", container]))?
+            .trim()
+            .to_owned(),
+    )
+}
+
+/// The label `name` of `container`.
+fn label(container: &str, name: &str) -> Result<String, Box<dyn Error>> {
+    inspect(
+        container,
+        &format!("{{{{index .Config.Labels \"{name}\"}}}}"),
+    )
+}
+
+/// A project folder with `README.md`, `src/main.rs`, and `configs`, each a path below the folder and
+/// a name; the configurations have a comment and a trailing comma, as VS Code allows. Returns
+/// the folder and its canonical path.
+fn devcontainer_project(
+    configs: &[(&str, &str)],
+) -> Result<(tempfile::TempDir, PathBuf), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let root = project.path().canonicalize()?;
+    for (file, name) in configs {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().ok_or("a configuration needs a folder")?)?;
+        std::fs::write(
+            &path,
+            format!(
+                "// Made by guru's tests.\n{{ \"name\": \"{name}\", \"image\": \"{ALPINE}\", \
+                 \"overrideCommand\": true, }}\n"
+            ),
+        )?;
+    }
+    std::fs::write(root.join("README.md"), "inside the container\n")?;
+    std::fs::create_dir(root.join("src"))?;
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n")?;
+    Ok((project, root))
+}
+
+/// The editor core with the real file, picker, and remote services on this machine, started
+/// in a folder without file arguments and with `[container] detect = "always"`, so that it
+/// asks inside this repository's devcontainer too. The state file trusts the project's folder,
+/// so that "Start devcontainer" starts at once.
+struct Offered {
+    editor: guru::core::editor::Editor,
+    files: tokio::sync::mpsc::Sender<guru::files::FileRequest>,
+    picker: std::sync::mpsc::SyncSender<guru::picker::PickerRequest>,
+    remote: guru::app::remote::RemoteService,
+    messages: tokio::sync::mpsc::Receiver<ServiceMessage>,
+    cancel: tokio_util::sync::CancellationToken,
+    _control: tempfile::TempDir,
+}
+
+impl Drop for Offered {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl Offered {
+    async fn start(dir: &Path, home: &Path, trusted: &Path) -> Result<Self, Box<dyn Error>> {
+        use guru::app::registry::EnvRegistry;
+        use guru::app::remote::{self, RemoteSettings};
+        use guru::core::clock::ManualClock;
+        use guru::core::devcontainer::DetectMode;
+        use guru::core::editor::{Editor, EditorConfig, Startup};
+        use guru::core::event::Event;
+        use guru::core::state::SavedState;
+        use guru::core::trust::{SavedTrust, TrustDecision};
+        use guru::env::LocalEnv;
+        use guru::files::{ServiceConfig, run_service};
+        use guru::picker::PickerOptions;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let control = tempfile::tempdir()?;
+        let settings = RemoteSettings {
+            ssh: SshOptions::new(control.path().to_path_buf()),
+            container: ContainerOptions::default(),
+            devcontainer: PathBuf::from("devcontainer"),
+            idle_disconnect: None,
+            ssh_config: None,
+        };
+        let statuses = tokio::sync::mpsc::unbounded_channel();
+        let registry = EnvRegistry::new(EnvHandle::new(Arc::new(LocalEnv::new())))
+            .with_factory(remote::factory(&settings, statuses.0.clone()));
+        let (replies, messages) = tokio::sync::mpsc::channel(256);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (remote, _task) = remote::start(
+            settings,
+            registry.clone(),
+            None,
+            statuses,
+            replies.clone(),
+            cancel.clone(),
+        );
+        let home = EnvPath::from_local(home)?;
+        let (files, requests) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(run_service(
+            requests,
+            replies.clone(),
+            Arc::new(registry.clone()),
+            ServiceConfig {
+                home: Some(home.clone()),
+                // The test made the folder, so it is the user's.
+                uid: Some(std::fs::metadata(dir)?.uid()),
+                ..ServiceConfig::default()
+            },
+            cancel.clone(),
+        ));
+        let (picker, _thread) = guru::picker::spawn(
+            Arc::new(registry),
+            tokio::runtime::Handle::current(),
+            replies,
+            PickerOptions {
+                walk_local: false,
+                threads: 1,
+            },
+        )?;
+        let config = EditorConfig {
+            cwd: Some(EnvPath::from_local(dir)?),
+            home: Some(home),
+            devcontainer_detect: DetectMode::Always,
+            ..EditorConfig::default()
+        };
+        let mut offered = Self {
+            editor: Editor::new(config, Arc::new(ManualClock::default())),
+            files,
+            picker,
+            remote,
+            messages,
+            cancel,
+            _control: control,
+        };
+        let effects = offered.editor.start(Startup::default());
+        offered.carry(effects)?;
+        let trust = SavedTrust {
+            env: "local".into(),
+            root: format!("file://{}", trusted.display()),
+            decision: TrustDecision::Trusted,
+            config_hash: None,
+            time: 1,
+        };
+        let state = SavedState {
+            trust: vec![trust],
+            ..SavedState::default()
+        };
+        let effects = offered
+            .editor
+            .handle(Event::Service(ServiceMessage::StateLoaded {
+                state: Box::new(state),
+                notice: None,
+            }));
+        offered.carry(effects)?;
+        Ok(offered)
+    }
+
+    /// Hands the effects this test needs to the services, as the event loop does.
+    fn carry(&mut self, effects: Vec<guru::core::event::Effect>) -> TestResult {
+        use guru::core::event::Effect;
+        use guru::files::FileRequest;
+        use guru::picker::PickerRequest;
+
+        for effect in effects {
+            let request = match effect {
+                Effect::LoadFile {
+                    buffer,
+                    location,
+                    binary,
+                    encoding,
+                } => FileRequest::Load {
+                    buffer,
+                    location,
+                    binary,
+                    encoding,
+                },
+                Effect::ClassifyFile { buffer, location } => {
+                    FileRequest::Classify { buffer, location }
+                }
+                Effect::CheckDirectory { location } => FileRequest::CheckDirectory { location },
+                Effect::FindProjectConfig { dir } => FileRequest::FindProjectConfig { dir },
+                Effect::FindDevcontainer { dir } => FileRequest::FindDevcontainer { dir },
+                Effect::PickerOpen { id, feed } => {
+                    self.picker
+                        .try_send(PickerRequest::Open { id, feed })
+                        .map_err(|_| "the picker service is busy")?;
+                    continue;
+                }
+                Effect::PickerQuery { id, query } => {
+                    self.picker
+                        .try_send(PickerRequest::Query { id, query })
+                        .map_err(|_| "the picker service is busy")?;
+                    continue;
+                }
+                Effect::PickerClose { id } => {
+                    self.picker
+                        .try_send(PickerRequest::Close { id })
+                        .map_err(|_| "the picker service is busy")?;
+                    continue;
+                }
+                Effect::Remote(command) => {
+                    self.remote
+                        .send(*command)
+                        .map_err(|_| "the remote service is busy")?;
+                    continue;
+                }
+                _ => continue,
+            };
+            self.files
+                .try_send(request)
+                .map_err(|_| "the file service is busy")?;
+        }
+        Ok(())
+    }
+
+    /// Gives the editor what the services send until `done` holds.
+    async fn until(
+        &mut self,
+        what: &str,
+        wait: Duration,
+        done: impl Fn(&guru::core::editor::Editor) -> bool,
+    ) -> TestResult {
+        use guru::core::event::Event;
+
+        let deadline = tokio::time::Instant::now() + wait;
+        while !done(&self.editor) {
+            let Ok(message) = tokio::time::timeout_at(deadline, self.messages.recv()).await else {
+                return Err(format!("no {what}; the message: {}", self.message()).into());
+            };
+            let message = message.ok_or("the services stopped")?;
+            let effects = self.editor.handle(Event::Service(message));
+            self.carry(effects)?;
+        }
+        Ok(())
+    }
+
+    fn keys(&mut self, notation: &str) -> TestResult {
+        use guru::core::event::{Event, TerminalEvent};
+        use guru::core::keymap::{NotationContext, parse_keys};
+
+        for key in parse_keys(notation, NotationContext::default())? {
+            let effects = self.editor.handle(Event::Terminal(TerminalEvent::Key(key)));
+            self.carry(effects)?;
+        }
+        Ok(())
+    }
+
+    fn message(&self) -> String {
+        self.editor
+            .message()
+            .map(|m| m.text().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// The question, once it is asked.
+    async fn question(&mut self) -> Result<String, Box<dyn Error>> {
+        self.until("devcontainer question", ANSWER_TIMEOUT, |e| {
+            e.prompt().is_some()
+        })
+        .await?;
+        Ok(self
+            .editor
+            .prompt()
+            .map(|p| p.message.clone())
+            .unwrap_or_default())
+    }
+
+    /// Answers "Start devcontainer", picks the configuration whose name is `choose` if the
+    /// project has several, and waits until the start ends. Returns the container's id and
+    /// the place the tab page opened, `container://{id}{path}`.
+    async fn start_devcontainer(
+        &mut self,
+        choose: Option<&str>,
+    ) -> Result<(String, String), Box<dyn Error>> {
+        self.question().await?;
+        self.keys("s")?;
+        if let Some(name) = choose {
+            self.until("configurations in the picker", ANSWER_TIMEOUT, |e| {
+                e.picker()
+                    .is_some_and(|p| !p.results().running && p.results().total > 1)
+            })
+            .await?;
+            self.keys(name)?;
+            self.until("chosen configuration", ANSWER_TIMEOUT, |e| {
+                e.picker()
+                    .is_some_and(|p| p.query() == name && p.results().matched == 1)
+            })
+            .await?;
+            self.keys("<CR>")?;
+        }
+        // A failed start shows the CLI's log and the error in the output view.
+        self.until("started devcontainer", START_TIMEOUT, |e| {
+            e.output().is_some()
+                || e.message()
+                    .is_some_and(|m| m.text().starts_with("container://"))
+        })
+        .await?;
+        if let Some(output) = self.editor.output() {
+            return Err(output.lines().collect::<Vec<_>>().join("\n").into());
+        }
+        let opened = self.message();
+        let container = opened
+            .strip_prefix("container://")
+            .and_then(|rest| rest.split('/').next())
+            .ok_or("no container in the message")?
+            .to_owned();
+        Ok((container, opened))
+    }
+
+    /// Opens `name` and waits until it is read.
+    async fn open(&mut self, name: &str) -> Result<String, Box<dyn Error>> {
+        self.keys(&format!(":e {name}<CR>"))?;
+        self.until(&format!("text of {name}"), ANSWER_TIMEOUT, |e| {
+            e.current_buffer()
+                .is_some_and(|b| !b.text().contents().is_empty())
+        })
+        .await?;
+        let buffer = self.editor.current_buffer().ok_or("no buffer")?;
+        let location = buffer.location().ok_or("the buffer has no file")?;
+        Ok(format!("{location}: {}", buffer.text().contents()))
+    }
+}
+
+/// A start from the offer creates a container labelled with the folder and the configuration,
+/// and opens the working directory's place in the workspace folder, in the startup tab page.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires podman and the Dev Containers CLI"]
+async fn a_start_from_the_offer_labels_the_container_and_opens_the_workspace() -> TestResult {
+    let (_project, root) = devcontainer_project(&[(".devcontainer/devcontainer.json", "Alpine")])?;
+    let _removed = RemovedFor(root.clone());
+    let home = tempfile::tempdir()?;
+    let mut guru = Offered::start(&root.join("src"), home.path(), &root).await?;
+    assert_eq!(
+        guru.question().await?,
+        format!(
+            "{} has a devcontainer configuration: .devcontainer/devcontainer.json (\"Alpine\")",
+            root.display()
+        )
+    );
+    let (container, opened) = guru.start_devcontainer(None).await?;
+    assert_eq!(
+        label(&container, "devcontainer.local_folder")?,
+        root.display().to_string()
+    );
+    assert_eq!(
+        label(&container, "devcontainer.config_file")?,
+        root.join(".devcontainer/devcontainer.json")
+            .display()
+            .to_string()
+    );
+    let folder = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("the folder's name")?;
+    assert_eq!(
+        opened,
+        format!("container://{container}/workspaces/{folder}/src")
+    );
+    assert_eq!(
+        guru.editor.tab_count(),
+        1,
+        "the startup tab page was reused"
+    );
+    assert_eq!(
+        guru.open("main.rs").await?,
+        format!("container://{container}/workspaces/{folder}/src/main.rs: fn main() {{}}")
+    );
+    Ok(())
+}
+
+/// The CLI reuses the container it made for the folder and configuration: a second start
+/// connects to it, and so does a start after it was stopped, which starts it again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires podman and the Dev Containers CLI"]
+async fn a_second_start_connects_to_the_same_container_also_once_stopped() -> TestResult {
+    let (_project, root) = devcontainer_project(&[(".devcontainer.json", "Alpine")])?;
+    let _removed = RemovedFor(root.clone());
+    let home = tempfile::tempdir()?;
+    let (first, _) = Offered::start(&root, home.path(), &root)
+        .await?
+        .start_devcontainer(None)
+        .await?;
+    let (second, _) = Offered::start(&root, home.path(), &root)
+        .await?
+        .start_devcontainer(None)
+        .await?;
+    assert_eq!(second, first, "the running container is reused");
+    run(Command::new("podman")
+        .args(["stop", "-t", "0", "--", &first])
+        .stdout(Stdio::null()))?;
+    assert_eq!(inspect(&first, "{{.State.Running}}")?, "false");
+    let mut guru = Offered::start(&root, home.path(), &root).await?;
+    let (third, _) = guru.start_devcontainer(None).await?;
+    assert_eq!(third, first, "the stopped container is reused");
+    assert_eq!(inspect(&first, "{{.State.Running}}")?, "true");
+    let text = guru.open("README.md").await?;
+    assert!(text.ends_with(": inside the container"), "{text}");
+    Ok(())
+}
+
+/// Two configurations of one folder give two containers, each labelled with its own
+/// configuration; choosing one again connects to its container.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires podman and the Dev Containers CLI"]
+async fn two_configurations_of_one_folder_give_two_containers() -> TestResult {
+    let (_project, root) = devcontainer_project(&[
+        (".devcontainer/alpha/devcontainer.json", "Alpha"),
+        (".devcontainer/beta/devcontainer.json", "Beta"),
+    ])?;
+    let _removed = RemovedFor(root.clone());
+    let home = tempfile::tempdir()?;
+    let mut guru = Offered::start(&root, home.path(), &root).await?;
+    assert_eq!(
+        guru.question().await?,
+        format!(
+            "{} has 2 devcontainer configurations: Alpha, Beta",
+            root.display()
+        )
+    );
+    let (alpha, _) = guru.start_devcontainer(Some("Alpha")).await?;
+    let (beta, _) = Offered::start(&root, home.path(), &root)
+        .await?
+        .start_devcontainer(Some("Beta"))
+        .await?;
+    assert_ne!(alpha, beta, "each configuration has its own container");
+    for (container, folder) in [(&alpha, "alpha"), (&beta, "beta")] {
+        assert_eq!(
+            label(container, "devcontainer.config_file")?,
+            root.join(format!(".devcontainer/{folder}/devcontainer.json"))
+                .display()
+                .to_string()
+        );
+    }
+    let (again, _) = Offered::start(&root, home.path(), &root)
+        .await?
+        .start_devcontainer(Some("Alpha"))
+        .await?;
+    assert_eq!(again, alpha);
     Ok(())
 }

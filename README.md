@@ -30,6 +30,8 @@ or Docker) as if they were local, through names such as `ssh://build-01/~/notes.
 with a remote working directory (`:cd ssh://build-01/srv/app`, `:Remote ssh`, `:Container
 attach`, or `:Container up` for a Dev Container), shell commands, `:grep`, `:make`, Git, and
 language servers run there, and it asks for SSH passwords and passphrases on its command line.
+Started without files in a project with a `devcontainer.json`, it offers to start that Dev
+Container and open the project inside it (`:Container detect` asks again).
 It hosts AI coding agents that speak the Agent Client Protocol, such as Claude
 (`claude-agent-acp`) and Google Antigravity (`agy acp`), in a pane beside your files
 (`:Agent`, `<Leader>aa`): the agent runs in the project's devcontainer or on an SSH host,

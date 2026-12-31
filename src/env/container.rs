@@ -751,6 +751,7 @@ pub(super) fn parse_stat(out: &str) -> Option<(FileStat, u64)> {
             modified: None,
             mode,
             read_only: mode & 0o222 == 0 || !writable,
+            owner: None,
         },
         links,
     ))
@@ -1411,6 +1412,7 @@ impl ContainerEnv {
                 modified: stat.modified,
                 mode: stat.mode,
                 read_only: stat.mode & 0o222 == 0,
+                owner: None,
             })),
         }
     }

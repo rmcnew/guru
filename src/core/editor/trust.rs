@@ -77,6 +77,12 @@ impl Editor {
                 .push(Effect::FindProjectConfig { dir: dir.path });
             self.trust.project_pending = true;
         }
+        self.devcontainer_state_loaded();
+    }
+
+    /// Whether trust questions wait for the prompt.
+    pub(super) fn trust_questions_waiting(&self) -> bool {
+        !self.trust.queue.is_empty()
     }
 
     /// Asks whether to trust a project, now or once the prompt is free.

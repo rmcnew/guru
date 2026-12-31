@@ -216,7 +216,7 @@ fn unescape_file_name(word: &str) -> String {
 pub(super) const SUBCOMMANDS: &[(&str, &[&str])] = &[
     ("Agent", &super::agent::SUBCOMMANDS),
     ("Config", &["edit", "reload"]),
-    ("Container", &["attach", "up"]),
+    ("Container", &["attach", "detect", "up"]),
     ("Git", &["hunk", "blame", "diff"]),
     ("Git hunk", &["preview", "reset"]),
     ("Job", &["list", "stop", "view"]),

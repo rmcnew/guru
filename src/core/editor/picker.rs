@@ -96,7 +96,8 @@ impl Editor {
             PickerSource::Symbols
             | PickerSource::Outline
             | PickerSource::CodeActions
-            | PickerSource::AgentSessions => PickerFeed::Items(Vec::new()),
+            | PickerSource::AgentSessions
+            | PickerSource::DevcontainerConfigs => PickerFeed::Items(Vec::new()),
         };
         self.close_picker();
         self.next_picker = self.next_picker.wrapping_add(1);
@@ -143,6 +144,7 @@ impl Editor {
         if let Some(picker) = self.picker.take() {
             self.effects.push(Effect::PickerClose { id: picker.id() });
             self.lsp_symbols_closed(picker.id());
+            self.devcontainer_picker_closed(picker.id());
             self.redraw = true;
         }
     }
@@ -258,7 +260,10 @@ impl Editor {
         let Some(picker) = self.picker.as_ref() else {
             return;
         };
-        if matches!(picker.source(), PickerSource::Commands | PickerSource::Help) {
+        if matches!(
+            picker.source(),
+            PickerSource::Commands | PickerSource::Help | PickerSource::DevcontainerConfigs
+        ) {
             self.error("guru: these results are not places in files");
             return;
         }
@@ -301,7 +306,8 @@ impl Editor {
                     | PickTarget::Action(_)
                     | PickTarget::Help(_)
                     | PickTarget::CodeAction(_)
-                    | PickTarget::AgentSession(_) => {
+                    | PickTarget::AgentSession(_)
+                    | PickTarget::DevcontainerConfig(_) => {
                         return None;
                     }
                 };
@@ -514,7 +520,8 @@ impl Editor {
             | PickTarget::Action(_)
             | PickTarget::Help(_)
             | PickTarget::CodeAction(_)
-            | PickTarget::AgentSession(_) => Preview {
+            | PickTarget::AgentSession(_)
+            | PickTarget::DevcontainerConfig(_) => Preview {
                 id,
                 ..Preview::default()
             },
@@ -635,6 +642,7 @@ impl Editor {
             }
             PickTarget::CodeAction(index) => self.code_action_picked(index),
             PickTarget::AgentSession(id) => self.agent_session_picked(id),
+            PickTarget::DevcontainerConfig(index) => self.devcontainer_config_picked(index),
         }
         self.redraw = true;
     }

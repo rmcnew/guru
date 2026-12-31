@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| **Status** | Ready for implementation: decisions settled, the review of 2026-12-27 addressed, and every public item approved (2026-12-27) |
-| **Date** | 2026-12-26, revised 2026-12-27 |
+| **Status** | Built: phases P1 to P4 (2026-12-31). The design as built is in the [design note](../designs/devcontainer-detection_2026-12-31.md) |
+| **Date** | 2026-12-26, revised 2026-12-27 and 2026-12-31 |
 | **Feature** | Offer to start a project's devcontainer, or reuse the one that exists, and connect to it when guru opens the project |
 | **Builds on** | Design §10.4 and §17.1 of the [initial design](../designs/completed/initial_design_2026-12-13.md); plan M7.4 and M7.5 of the [implementation plan](completed/implementation_plan_2026-12-16.md) |
-| **Related documents** | [AGENTS.md](../AGENTS.md), [rust-instructions.md](../rust-instructions.md), [security review](../designs/completed/security_review_2026-12-25.md) |
+| **Related documents** | [AGENTS.md](../AGENTS.md), [rust-instructions.md](../rust-instructions.md), [security review](../designs/completed/security_review_2026-12-25.md), [design note](../designs/devcontainer-detection_2026-12-31.md) |
 
 This plan adds automatic detection of devcontainer configurations. It describes what the user
 sees, how the work divides between the editor core and the services, the new types and
@@ -951,3 +951,4 @@ was checked against the code before the plan was changed.
 | 2026-12-27 | The maintainer approved the public items of §5.7. Addressed the review of the same day (§15): canonical discovery, the ownership rule (D10, `FileStat::owner`), links and candidates, the gate before the question and the rule for keys typed earlier, answers from a busy file service, `"always"` inside a container, the picker's order and `<C-q>`, tab reuse decided at the end of a start, the subdirectory fallback, `parse_config_name`, and sanitized parts of the question. Added R11, R12, Q8, and Q9; refined D4, D5, D7, and D9. |
 | 2026-12-27 | The maintainer approved D10 and the public items the review changed or added. The plan is ready for P1. |
 | 2026-12-28 | P1 implemented, then corrected after its code review (`code_reviews/feature-devcontainer-detection.md`): names lose the whitespace around them before the cut, so they are never blank; paths with a `..` component are refused at `DevcontainerProject::new`; a comma that follows no value stays an error; a `name` that is not a string is skipped without being built; `//` comments end at a carriage return; and a byte-order mark is dropped before parsing (§5.3, §5.8, §8). |
+| 2026-12-31 | P2 to P4 implemented. Discovery, `FileStat::owner`, and `[container] detect` (P2); the offer, `:Container detect`, and the picker of configurations (P3); end-to-end tests, real-program tests of the CLI's reuse rule, the startup measurement (the question is shown 30 ms after the process starts, as is the first frame), and the documentation, with a design note for the §10.4 rows and the security table while Q4 is open (P4). Differences from the plan: `files::ServiceConfig` gained `home` and `uid`; `:Container up` is refused while an offer the user was asked, or `:Container detect`, is under way, and an automatic offer not yet asked gives way to it; an end of `:Container up` with no run under way is ignored; pasted text counts as typed, except at a question; the real-program tests drive the editor core with the real services, because the `remote` CI job runs only `tests/remote.rs`. |

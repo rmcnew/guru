@@ -17,6 +17,7 @@ mod cmdcomplete;
 mod cmdedit;
 mod cmdhistory;
 mod cmdline;
+mod devcontainer;
 mod diff;
 mod display;
 mod excmd;
@@ -275,6 +276,10 @@ pub struct EditorConfig {
     pub persist_registers: bool,
     /// What `:version` shows about this build and its directories.
     pub about: About,
+    /// When guru offers to start the working directory's devcontainer (`[container] detect`).
+    pub devcontainer_detect: crate::core::devcontainer::DetectMode,
+    /// Whether guru runs inside a container, where `"auto"` makes no offer.
+    pub in_container: bool,
 }
 
 /// What `:version` shows besides the version itself (`:help :version`).
@@ -317,6 +322,8 @@ impl Default for EditorConfig {
             agents: crate::core::agent::config::AgentsConfig::default(),
             persist_registers: true,
             about: About::default(),
+            devcontainer_detect: crate::core::devcontainer::DetectMode::default(),
+            in_container: false,
         }
     }
 }
@@ -537,6 +544,8 @@ pub struct Editor {
     lsp: lsp::LspState,
     /// Project trust and the project configuration (design §17.1).
     trust: trust::TrustState,
+    /// The devcontainer offer (plan `feature-devcontainer-detection`).
+    devcontainer: devcontainer::DevcontainerOffer,
     /// Remote environments: their connections, and prompts while they connect (plan M7).
     remote: remote::RemoteState,
     /// The popup next to the cursor: hover, signature help, a diagnostic, documentation.
@@ -720,6 +729,10 @@ impl Editor {
             picked_position: None,
             lsp: lsp::LspState::new(config.lsp.clone()),
             trust: trust::TrustState::default(),
+            devcontainer: devcontainer::DevcontainerOffer::new(
+                config.devcontainer_detect,
+                config.in_container,
+            ),
             remote: remote::RemoteState::new(config.remote_poll),
             popup: None,
             lsp_pending_edits: Vec::new(),
@@ -972,6 +985,7 @@ impl Editor {
             self.collect_lsp();
             self.next_trust_question();
             self.next_askpass();
+            self.next_devcontainer_offer();
             self.collect_diff();
             self.collect_git();
             self.collect_shown_envs();
@@ -1461,6 +1475,9 @@ impl Editor {
             self.resume_commands();
             return;
         }
+        // The automatic devcontainer offer becomes a message once the user has typed: a key
+        // such as `s` is also a Normal-mode command.
+        self.devcontainer.note_typed();
         if self.confirm.is_some() {
             self.confirm_key(key);
             return;
@@ -1520,6 +1537,8 @@ impl Editor {
             // A question is answered with one key; pasted text does not answer it.
             return;
         }
+        // Pasted text counts as typed, as it does where the terminal sends it as keys.
+        self.devcontainer.note_typed();
         if self.picker.is_some() {
             self.paste_picker(text);
             return;
@@ -1686,6 +1705,9 @@ impl Editor {
             ServiceMessage::Agent(event) => self.agent_event(*event),
             ServiceMessage::ProjectConfigFound(found) => {
                 self.project_config_found(found.map(|f| *f))
+            }
+            ServiceMessage::DevcontainerFound { dir, result } => {
+                self.devcontainer_found(dir, result);
             }
             ServiceMessage::ApprovedConfigRead { hash, result } => {
                 self.approved_config_read(&hash, result);

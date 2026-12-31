@@ -284,6 +284,9 @@ pub struct FileStat {
     /// permission bits, or the system denies the user write access. Environments without
     /// access checks use the permission bits alone.
     pub read_only: bool,
+    /// The user ID of its owner, where the environment reports one: the local environment
+    /// always does, SSH hosts and containers report none.
+    pub owner: Option<u32>,
 }
 
 /// An entry of a directory listing.

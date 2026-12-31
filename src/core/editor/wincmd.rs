@@ -923,6 +923,9 @@ impl Editor {
     /// The file service's answer to [`Effect::CheckDirectory`]: a directory that exists takes
     /// its canonical name; one that does not is taken back wherever it is still current.
     pub(super) fn directory_checked(&mut self, location: &Location, check: DirectoryCheck) {
+        if self.devcontainer_directory_checked(location, &check) {
+            return;
+        }
         let replace = |dir: &mut Option<Location>, with: Option<Location>| {
             if dir.as_ref() == Some(location) {
                 *dir = with;
