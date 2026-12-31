@@ -105,7 +105,7 @@ commands and layout), M3 (presentation and navigation), M4 (quickfix and jobs), 
 server protocol), M6 (Git and diff mode), M7 (remote environments), M8 (AI agent pane), and M9
 (persistence and 1.0) of the
 [implementation plan](plans/completed/implementation_plan_2026-12-16.md) are
-done, and the crate's version is 1.0.0: the library and a
+done, and the crate's version is 0.1.2: the library and a
 thin binary; the environment abstraction, file loading, and configuration; the terminal UI and
 the event loop; an editor with Vim's modes, operator/motion grammar, registers (with the system
 clipboard), macros, marks, an undo tree, safe saves in any supported encoding, external-change
