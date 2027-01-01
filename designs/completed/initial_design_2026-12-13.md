@@ -1613,7 +1613,7 @@ connections at exit.
 | Change detection | No remote file watching. Checks run on focus, on buffer entry, before writes, and on a slow timer for visible buffers (`[remote] poll_interval_seconds`, default 15). |
 | Latency | Every operation is asynchronous with progress shown in the status line; directories in the file tree load lazily; the fuzzy finder streams results. |
 | Disconnects | The environment is marked disconnected; buffers keep their text (modified buffers are already in their recovery journals). Operations reconnect with backoff (1 s, doubling to 60 s); `:Remote reconnect` forces it. Writes of files with several hard links copy the file beside itself first, since the local backup directory is out of reach. |
-| Processes | A short POSIX wrapper, the same text every time, sets the working directory and variables from positional parameters and reports the process id, a missing program, or a missing directory before `exec`; killing a process kills that id on the host. `:!` and `:shell` get the terminal through `ssh -t` over the master. |
+| Processes | A short POSIX wrapper, the same text every time, sets the working directory from positional parameters and the variables from its standard input, where their values are on no command line, and reports the process id, a missing program, or a missing directory before `exec`; killing a process kills that id on the host. `:!` and `:shell` get the terminal through `ssh -t` over the master. |
 | Remote tools | Language servers, `git`, grep and make jobs, and ACP agents run on the remote host. |
 
 ### 10.4 Devcontainer environment
@@ -2048,8 +2048,9 @@ wherever they run. guru forwards none of its own environment variables to an age
 environment; `[agents.<name>] environment` sets variables for an agent, as
 `[language_servers.<name>] environment` does for a server. Its values never go on a command
 line that other users of the machine can read: in a container they reach the agent through
-the engine's environment (`-e NAME`), and a terminal sign-in on an SSH host, where `ssh -t`
-could carry them only on its command line, goes without them. The project root is the working
+the engine's environment (`-e NAME`), on an SSH host through the wrapper's standard input
+([§10.3](#103-ssh-environment)), and a terminal sign-in on an SSH host, where `ssh -t` could
+carry them only on its command line, goes without them. The project root is the working
 directory of the tab page where `:Agent new` runs.
 
 ### 16.3 Protocol usage
@@ -2809,3 +2810,4 @@ max_file_size_mib = 4096   # default: 1024
 | 2026-12-25 | Renamed the project from `vied` to `guru`: the crate and its binary, the configuration, state, cache, and runtime directories (`$XDG_CONFIG_HOME/guru` and the others), a project's `.guru/` directory, the environment variables (`GURU_LOG`, `GURU_ASKPASS_SOCKET`, `GURU_ASKPASS_TOKEN`), and the undo files' magic number (`GURUUNDO`). Nothing was released under the old name, so nothing reads the old directories. |
 | 2026-12-27 | Revised D6 and NFR-8: guru supports Linux only (x86-64 and aarch64), and macOS is dropped; remote hosts can still be any POSIX system. The crate stops a build for another system with `compile_error!`; CI runs on Ubuntu only, and the release workflow builds the two Linux targets. Container bind mounts are always verified (no fallback for engines in a virtual machine, [§10.4](#104-devcontainer-environment)), the clipboard uses `arboard`'s X11 and Wayland selections ([§6.5](#65-registers-and-clipboard)), and the SSH control socket limit follows Linux's 108-byte socket paths ([§10.3](#103-ssh-environment)). |
 | 2027-01-01 | Vim's color schemes as built-in themes ([§8.4](#84-themes)): made from Vim's files by a script that has Vim load each scheme, with the schemes' GUI colors and attributes, a scheme's light version as `{name}-light`, and Vim's `default` as `vim`; distributed under the Vim license, with its text and each scheme's header. |
+| 2027-01-01 | Environment variables of a process on an SSH host reach it on the wrapper's standard input instead of as the remote shell's arguments, where other users of the host could read them ([§10.3](#103-ssh-environment), [§16.2](#162-where-agents-run); finding H-1 of the more-agents plan review). |

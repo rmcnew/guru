@@ -194,13 +194,23 @@ impl Drop for Server {
 impl Server {
     /// Starts `sshd`; `passphrase` protects the user's key, so that `ssh` asks for it.
     fn start(passphrase: Option<&str>) -> Result<Self, Box<dyn Error>> {
-        Self::start_for_user(passphrase, None)
+        Self::start_with(passphrase, None, "")
     }
 
     /// Starts `sshd` allowing `target_user` (or the current user when `None`) to sign in.
     fn start_for_user(
         passphrase: Option<&str>,
         target_user: Option<&str>,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::start_with(passphrase, target_user, "")
+    }
+
+    /// Starts `sshd` with `extra` lines in its configuration, in which `{dir}` is the server's
+    /// directory.
+    fn start_with(
+        passphrase: Option<&str>,
+        target_user: Option<&str>,
+        extra: &str,
     ) -> Result<Self, Box<dyn Error>> {
         let dir = tempfile::tempdir()?;
         let path = |name: &str| dir.path().join(name);
@@ -233,10 +243,11 @@ impl Server {
                 "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\n\
                  PidFile {}\nStrictModes no\nUsePAM {use_pam}\nPasswordAuthentication no\n\
                  KbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\n\
-                 Subsystem sftp internal-sftp\nLogLevel ERROR\n",
+                 Subsystem sftp internal-sftp\nLogLevel ERROR\n{}",
                 path("host").display(),
                 path("authorized_keys").display(),
                 path("sshd.pid").display(),
+                extra.replace("{dir}", &dir.path().to_string_lossy()),
             ),
         )?;
         let host_key = std::fs::read_to_string(path("host.pub"))?;
@@ -324,6 +335,7 @@ async fn an_ssh_host_conforms() -> TestResult {
     conformance::check_files(&env, &server.workdir("files")?, &LocalFixtures).await?;
     conformance::check_writes(&env, &server.workdir("writes")?, &LocalFixtures).await?;
     conformance::check_processes(&env).await?;
+    conformance::check_process_variables(&env).await?;
     conformance::check_host_facts(&env).await?;
     env.disconnect().await;
     Ok(())
@@ -540,6 +552,102 @@ fn sleeper() -> CommandSpec {
     CommandSpec::new("sleep")
         .arg("600")
         .stdout(StdioSpec::Piped)
+}
+
+/// The parent of the process `pid` of this machine, if it has one that can be read.
+fn parent(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(") ")?;
+    rest.split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+        .filter(|&p| p > 1)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires sshd and ssh"]
+async fn variables_given_to_an_ssh_process_are_on_no_command_line() -> TestResult {
+    // Plan more-agents H-1: the values were arguments of the remote shell, which every user of
+    // the host can read in its process list. The host's `sh` is a shim that records its
+    // arguments, which are the wrapper's before it starts the program; and the host is this
+    // machine, so the program's process and those above it, up to `sshd`, can be read here.
+    let server = Server::start_with(
+        None,
+        None,
+        "SetEnv PATH={dir}/shim:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n",
+    )?;
+    let shim = server.dir.path().join("shim");
+    let record = shim.join("arguments");
+    std::fs::create_dir_all(&shim)?;
+    std::fs::write(
+        shim.join("sh"),
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nexec /bin/sh \"$@\"\n",
+            record.display()
+        ),
+    )?;
+    std::fs::set_permissions(
+        shim.join("sh"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )?;
+    let env = EnvHandle::new(Arc::new(SshEnv::new(Server::host()?, server.options())));
+    let secret = "sk-or-v1-guru-test-secret";
+    let spec = sleeper()
+        .env("GURU_TEST_KEY", secret)
+        .env("GURU_TEST_LINES", "one\ntwo");
+    let child = env.spawn(&spec).await?;
+    let pid = child.id().ok_or("the wrapper reports the id")?;
+    // The marker comes just before `exec`: the wrapper may still be the shell, or the kernel
+    // may not yet have set the program's environment. It names the process after it leaves
+    // the shell's memory, so an environment read after the name is the program's.
+    let mut environ = Vec::new();
+    for _ in 0..100 {
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))?;
+        environ = std::fs::read(format!("/proc/{pid}/environ"))?;
+        if comm.trim() == "sleep" && !environ.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let has = |entry: &[u8]| environ.split(|&b| b == 0).any(|e| e == entry);
+    assert!(
+        has(format!("GURU_TEST_KEY={secret}").as_bytes()),
+        "the program has it"
+    );
+    assert!(has(b"GURU_TEST_LINES=one\ntwo"), "with its line break");
+    let mut process = Some(pid);
+    let mut checked = 0;
+    while let Some(p) = process {
+        let cmdline = std::fs::read(format!("/proc/{p}/cmdline"))?;
+        let text = String::from_utf8_lossy(&cmdline);
+        assert!(
+            !text.contains(secret),
+            "process {p} shows the key: {text:?}"
+        );
+        checked += 1;
+        if text.starts_with("sshd") {
+            break;
+        }
+        process = parent(p);
+    }
+    assert!(
+        checked >= 2,
+        "the program and the processes above it are read"
+    );
+    let arguments = std::fs::read_to_string(&record)?;
+    assert!(
+        arguments.contains("GURU_TEST_KEY"),
+        "the shim saw the wrapper: {arguments}"
+    );
+    assert!(
+        !arguments.contains(secret),
+        "the wrapper's arguments show the key"
+    );
+    assert!(!arguments.contains("one\ntwo"), "or the other value");
+    drop(child);
+    env.disconnect().await;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -892,6 +1000,7 @@ async fn an_alpine_container_conforms_inside_and_in_its_bind_mount() -> TestResu
         .await?;
     conformance::check_writes(&env, &writes, &inside).await?;
     conformance::check_processes(&env).await?;
+    conformance::check_process_variables(&env).await?;
     conformance::check_host_facts(&env).await?;
     // In the mount: host paths.
     let mounted = MountFixtures {

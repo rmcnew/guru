@@ -70,6 +70,7 @@ async fn the_local_environment_conforms() -> Result<(), Box<dyn Error>> {
     std::fs::create_dir(&writes)?;
     conformance::check_writes(&env, &EnvPath::from_local(&writes)?, &LocalFixtures).await?;
     conformance::check_processes(&env).await?;
+    conformance::check_process_variables(&env).await?;
     conformance::check_host_facts(&env).await?;
     Ok(())
 }

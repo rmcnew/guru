@@ -333,7 +333,7 @@ environment = { MY_AGENT_TOKEN = "..." }
 |-----|----------|
 | `command` {#config-agents.command} | The program |
 | `args` {#config-agents.args} | Its arguments |
-| `environment` {#config-agents.environment} | A table of environment variables for it, named with letters, digits, and `_`, not starting with a digit. guru passes nothing else of its own environment on to an agent: keys an agent needs go here, or where it runs. In a container, the values reach the agent through the container engine's environment, never on a command line. |
+| `environment` {#config-agents.environment} | A table of environment variables for it, named with letters, digits, and `_`, not starting with a digit. guru passes nothing else of its own environment on to an agent: keys an agent needs go here, or where it runs. The values are never on a command line, where other users of the machine could read them: in a container they reach the agent through the container engine's environment, and on an SSH host through the standard input of the shell that starts it. |
 | `review` {#config-agents.review} | `"always"` (the default): ask about a turn's changes when it ends; `"on-demand"`: only with `gr` or `:Agent review` |
 | `confirm_commands` {#config-agents.confirm_commands} | Ask before each command (default `true`) |
 | `allow_writes` {#config-agents.allow_writes} | Allow writes in the project for the whole session without asking (default `false`); writes outside the project and to `.git/`, `.guru/`, and `.devcontainer/` are always asked about |
