@@ -44,7 +44,7 @@ use openssh::Session;
 use openssh_sftp_client::error::SftpErrorKind;
 use openssh_sftp_client::metadata::{MetaData, Permissions};
 use openssh_sftp_client::{Sftp, SftpOptions};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::posix;
 use super::{
@@ -1334,13 +1334,32 @@ impl SshEnv {
             .map_err(|error| EnvError::host_check(CheckFailure::Probe(error)))
     }
 
+    /// Starts `command` on the host through the wrapper. The variables' values go to the
+    /// wrapper's standard input before the program's own input, never on its command line,
+    /// which every user of the host can read (plan more-agents H-1).
     async fn spawn_process(&self, command: &CommandSpec) -> Result<Child, EnvError> {
-        let conn = self.connection().await?;
-        let argv = posix::wrapped(command)?;
+        let posix::Reading {
+            argv,
+            input: values,
+        } = posix::wrapped_reading(command)?;
         let (stdin, stdout, stderr) = command.stdio();
+        if !values.is_empty() && stdin == StdioSpec::Inherit {
+            // The values would have to go through guru's own input.
+            return Err(EnvError::new(
+                EnvOp::Spawn,
+                command.working_dir(),
+                EnvErrorKind::InvalidInput,
+                "a remote command that reads guru's input cannot be given variables",
+            ));
+        }
+        let conn = self.connection().await?;
         let mut cmd = Arc::clone(&conn.session).arc_command("sh");
         cmd.args(argv.iter().skip(1));
-        cmd.stdin(stdio(stdin));
+        cmd.stdin(if values.is_empty() {
+            stdio(stdin)
+        } else {
+            openssh::Stdio::piped()
+        });
         // The marker comes first on standard output, which is read here.
         cmd.stdout(openssh::Stdio::piped());
         cmd.stderr(stdio(stderr));
@@ -1357,6 +1376,30 @@ impl SshEnv {
                 ));
             }
         };
+        let mut input = child.stdin().take();
+        if !values.is_empty() {
+            // The wrapper reads the values before it reports anything.
+            let pipe = input.as_mut().ok_or_else(|| {
+                EnvError::new(
+                    EnvOp::Spawn,
+                    command.working_dir(),
+                    EnvErrorKind::Other,
+                    "the remote command has no input for its variables",
+                )
+            })?;
+            let written = async {
+                pipe.write_all(&values).await?;
+                pipe.flush().await
+            };
+            written
+                .await
+                .map_err(|e| EnvError::io(EnvOp::Spawn, command.working_dir(), e))?;
+            if stdin != StdioSpec::Piped {
+                // Closed: a program given no input reads the end of it.
+                input = None;
+            }
+        }
+        drop(values);
         let mut out = child.stdout().take();
         let pid = match out.as_mut() {
             Some(out) => posix::read_marker(out, command).await?,
@@ -1373,10 +1416,7 @@ impl SshEnv {
             }
             (_, None) => None,
         };
-        let input = child
-            .stdin()
-            .take()
-            .map(|s| Box::new(s) as super::ChildStdin);
+        let input = input.map(|s| Box::new(s) as super::ChildStdin);
         let err = child
             .stderr()
             .take()

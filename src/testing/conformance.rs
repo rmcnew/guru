@@ -7,7 +7,7 @@
 
 use bytes::Bytes;
 use futures::StreamExt;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::core::agent::placement::LocalDirs;
 use crate::env::{
@@ -513,4 +513,77 @@ pub async fn check_processes(env: &EnvHandle) -> Result<(), ConformanceError> {
         Err(e) => Err(fail(check, format!("wrong error: {e}"))),
         Ok(_) => Err(fail(check, "a missing program started")),
     }
+}
+
+/// The variables [`check_process_variables`] gives its process: an empty one, line breaks (a
+/// final one too), and shell syntax, each of which must arrive as it is.
+pub const CONFORMANCE_VARIABLES: [(&str, &str); 4] = [
+    ("GURU_CONFORMANCE_EMPTY", ""),
+    ("GURU_CONFORMANCE_LINES", "first\nsecond\n"),
+    (
+        "GURU_CONFORMANCE_QUOTES",
+        "a 'b' \"c\" `id` $(x) $HOME = \\ d",
+    ),
+    ("GURU_CONFORMANCE_PLAIN", "s3cret"),
+];
+
+/// The process [`check_process_variables`] runs: it prints its variables, each in brackets,
+/// then its input.
+#[must_use]
+pub fn variables_process() -> CommandSpec {
+    let mut spec = CommandSpec::new("sh")
+        .args([
+            "-c",
+            "printf '[%s]' \"${GURU_CONFORMANCE_EMPTY-unset}\" \"$GURU_CONFORMANCE_LINES\" \
+             \"$GURU_CONFORMANCE_QUOTES\" \"$GURU_CONFORMANCE_PLAIN\"; exec cat",
+        ])
+        .stdin(StdioSpec::Piped)
+        .stdout(StdioSpec::Piped);
+    for (key, value) in CONFORMANCE_VARIABLES {
+        spec = spec.env(key, value);
+    }
+    spec
+}
+
+/// Runs the checks of a process's variables: each reaches the program as it is, an empty one
+/// set and empty, and the program reads its own input from the first byte. For environments
+/// that run programs; a fake one scripts [`variables_process`].
+///
+/// # Errors
+///
+/// Returns the first failed check.
+pub async fn check_process_variables(env: &EnvHandle) -> Result<(), ConformanceError> {
+    let check = "variables reach the program whole, and its input follows";
+    let mut child = env
+        .spawn(&variables_process())
+        .await
+        .map_err(|e| fail(check, e.to_string()))?;
+    let input = b"\nthe program's input";
+    if let Some(mut stdin) = child.take_stdin() {
+        stdin
+            .write_all(input)
+            .await
+            .map_err(|e| fail(check, e.to_string()))?;
+        stdin
+            .shutdown()
+            .await
+            .map_err(|e| fail(check, e.to_string()))?;
+    }
+    let mut out = String::new();
+    if let Some(mut stdout) = child.take_stdout() {
+        stdout
+            .read_to_string(&mut out)
+            .await
+            .map_err(|e| fail(check, e.to_string()))?;
+    }
+    child.wait().await.map_err(|e| fail(check, e.to_string()))?;
+    let mut expected: String = CONFORMANCE_VARIABLES
+        .iter()
+        .map(|(_, value)| format!("[{value}]"))
+        .collect();
+    expected.push_str(&String::from_utf8_lossy(input));
+    if out != expected {
+        return Err(fail(check, format!("got {out:?}, expected {expected:?}")));
+    }
+    Ok(())
 }

@@ -46,7 +46,7 @@ check = { command = "clippy" }
 |-----|----------|
 | `command` {#config-language_servers.command} | The program |
 | `args` {#config-language_servers.args} | Its arguments |
-| `environment` {#config-language_servers.environment} | A table of environment variables for it |
+| `environment` {#config-language_servers.environment} | A table of environment variables for it. The values are never on a command line: in a container they reach the server through the container engine's environment, and on an SSH host through the standard input of the shell that starts it |
 | `initialization_options` {#config-language_servers.initialization_options} | What `initializationOptions` sends |
 | `settings` {#config-language_servers.settings} | Its settings: sent as written with `workspace/didChangeConfiguration`, and the part a `workspace/configuration` request names (a section named after the server, when the settings do not have one, is the settings themselves) |
 | `root_markers` {#config-language_servers.root_markers} | File names that mark a project's root, nearest first |
