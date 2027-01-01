@@ -2509,6 +2509,29 @@ esac
     }
 
     #[tokio::test]
+    async fn an_empty_variable_reaches_the_process_set_and_empty() {
+        // Plan more-agents D6: the gateway's `ANTHROPIC_API_KEY` is set to the empty string,
+        // which the engine passes with `-e NAME` as set, not unset.
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let env = fake_env(recording_engine(dir.path()));
+        let spec = CommandSpec::new("sh")
+            .arg("-c")
+            .arg(r#"printf '%s' "${GURU_TEST_EMPTY+set}""#)
+            .env("GURU_TEST_EMPTY", "")
+            .stdout(StdioSpec::Piped);
+        let mut child = env.spawn_process(&spec).await.expect("it starts");
+        let mut out = String::new();
+        let mut stdout = child.take_stdout().expect("its output");
+        tokio::time::timeout(Duration::from_secs(30), stdout.read_to_string(&mut out))
+            .await
+            .expect("it ends in time")
+            .expect("it reads");
+        assert_eq!(out, "set");
+        let args = std::fs::read_to_string(dir.path().join("args")).expect("the arguments");
+        assert!(args.lines().any(|a| a == "GURU_TEST_EMPTY"), "{args}");
+    }
+
+    #[tokio::test]
     async fn a_file_inside_longer_than_the_output_limit_streams() {
         // Review M7 H-5: the read stopped at 16 MiB, and waited a minute for the engine.
         let dir = tempfile::tempdir().expect("a temporary directory");

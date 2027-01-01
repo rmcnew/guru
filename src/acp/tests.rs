@@ -943,6 +943,123 @@ async fn a_sign_in_without_methods_fails_the_start() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_sign_in_without_methods_asks_when_the_agent_has_a_sign_in_program() {
+    // Plan more-agents §6.3: as Copilot's ACP server, which offers no method.
+    let mut h = harness();
+    h.fake.reply(
+        "session/new",
+        FakeReply::Error {
+            code: -32000,
+            message: "authentication required".into(),
+        },
+    );
+    let mut agent = config();
+    agent.sign_in = Some(vec!["fake-agent".into(), "login".into()]);
+    h.start_with(agent, None);
+    match h.next().await {
+        AgentEvent::AuthRequired { methods, .. } => assert_eq!(methods, []),
+        other => panic!("expected AuthRequired, got {other:?}"),
+    }
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sign_in_without_methods_or_a_program_says_how_to_set_one() {
+    let mut h = harness();
+    h.fake.reply(
+        "session/new",
+        FakeReply::Error {
+            code: -32000,
+            message: "authentication required".into(),
+        },
+    );
+    h.start_with(config(), None);
+    match h.next().await {
+        AgentEvent::StartFailed { error, .. } => {
+            assert!(error.contains("set sign_in in [agents.fake]"), "{error}");
+        }
+        other => panic!("expected StartFailed, got {other:?}"),
+    }
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_agents_sign_in_methods_are_kept_in_its_info() {
+    let mut h = harness();
+    with_sign_in(&h.fake, false);
+    h.start_with(config(), None);
+    match h.next().await {
+        AgentEvent::Started { info, .. } => {
+            let ids: Vec<&str> = info.auth_methods.iter().map(|m| m.id.as_str()).collect();
+            assert_eq!(ids, ["login"]);
+        }
+        other => panic!("expected Started, got {other:?}"),
+    }
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_agents_run_at_once_each_with_its_own_environment() {
+    // Plan more-agents R5: sessions of two agents in one environment; an empty value is set
+    // and empty, not unset (D6).
+    let mut h = harness();
+    let mut first = config();
+    first.environment = vec![
+        ("KEY".into(), "one".into()),
+        ("EMPTY".into(), String::new()),
+    ];
+    let mut second = AgentConfig::new("other", "fake-agent", &["acp"]);
+    second.environment = vec![("KEY".into(), "two".into())];
+    for (session, agent) in [(S, first), (SessionId(2), second)] {
+        h.send(AgentCommand::Start {
+            session,
+            start: Box::new(StartRequest {
+                config: Arc::new(agent),
+                env: test_host(),
+                root: path("/p"),
+                resume: None,
+                acknowledged: None,
+            }),
+        });
+    }
+    let mut started = Vec::new();
+    while started.len() < 2 {
+        if let AgentEvent::Started { session, .. } = h.next().await {
+            started.push(session);
+        }
+    }
+    started.sort_by_key(|s| s.0);
+    assert_eq!(started, [S, SessionId(2)]);
+    let spawned = h.memory.spawned();
+    let vars: Vec<Vec<(String, String)>> = spawned
+        .iter()
+        .map(|spec| {
+            spec.env_vars()
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    assert!(
+        vars.contains(&vec![
+            ("KEY".to_string(), "one".to_string()),
+            ("EMPTY".to_string(), String::new())
+        ]),
+        "{vars:?}"
+    );
+    assert!(
+        vars.contains(&vec![("KEY".to_string(), "two".to_string())]),
+        "{vars:?}"
+    );
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_restart_loads_the_earlier_session() {
     let mut h = harness();
     with_sign_in(&h.fake, true);

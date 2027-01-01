@@ -463,13 +463,23 @@ impl Editor {
                 match (words.next(), words.next()) {
                     (None, _) => fixed(subcommands("Agent")),
                     (Some("new"), None) => fixed(&self.agents.config.names()),
-                    (Some("show"), None) => self
-                        .agents
-                        .sessions
-                        .iter()
-                        .map(|s| s.id.to_string())
-                        .filter(|id| id.starts_with(word))
-                        .collect(),
+                    // The session numbers, then the names of the agents that have sessions
+                    // (plan more-agents D25).
+                    (Some("show"), None) => {
+                        let mut items: Vec<String> = self
+                            .agents
+                            .sessions
+                            .iter()
+                            .map(|s| s.id.to_string())
+                            .collect();
+                        for session in &self.agents.sessions {
+                            if !items.contains(&session.config.name) {
+                                items.push(session.config.name.clone());
+                            }
+                        }
+                        items.retain(|item| item.starts_with(word));
+                        items
+                    }
                     (Some("mode"), None) => self.agent_mode_names(word),
                     (Some("add"), None) => fixed(&["diagnostics"]),
                     _ => return false,

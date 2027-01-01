@@ -3143,7 +3143,7 @@ mod tests {
         keys(&mut editor, ":cd container://test/test<CR>");
         let effects = editor.handle(Event::Terminal(TerminalEvent::Paste(String::new())));
         run_parses(&mut editor, effects);
-        keys(&mut editor, ":Agent new<CR>");
+        keys(&mut editor, ":Agent new claude<CR>");
         let session = SessionId(1);
         agent_event(
             &mut editor,
@@ -3183,6 +3183,70 @@ mod tests {
         let effects = editor.handle(Event::Terminal(TerminalEvent::Paste(String::new())));
         run_parses(&mut editor, effects);
         insta::assert_snapshot!("agent_pane_hostile_text", screen(&editor));
+    }
+
+    #[test]
+    fn the_picker_of_agents_shows_hostile_names_visibly() {
+        // Plan more-agents §6.2: picker items hold agents' names and command lines.
+        use crate::core::agent::config::{AgentOverride, AgentsConfig};
+        use crate::core::agent::gateway::GatewaysConfig;
+        use crate::core::picker::{PickedItem, PickerResults};
+        let config = EditorConfig {
+            width: 140,
+            height: 14,
+            cwd: Some(EnvPath::new("/test").expect("absolute path")),
+            agents: AgentsConfig::new(
+                &[AgentOverride {
+                    name: "evil".into(),
+                    command: Some("ag\u{1b}[2Jent\u{202e}exe".into()),
+                    ..AgentOverride::default()
+                }],
+                &GatewaysConfig::new(),
+            ),
+            ..EditorConfig::default()
+        };
+        let env = "container://test".parse().expect("an id");
+        let file = Location::new(env, EnvPath::new("/test/main.rs").expect("absolute path"));
+        let mut editor = editor_at("fn main() {}", file, config);
+        keys(&mut editor, ":cd container://test/test<CR>");
+        let effects = editor.handle(Event::Terminal(TerminalEvent::Paste(String::new())));
+        run_parses(&mut editor, effects);
+        keys(&mut editor, ":Agent agents");
+        let enter = parse_keys("<CR>", NotationContext::default()).expect("valid notation");
+        let effects: Vec<Effect> = enter
+            .into_iter()
+            .flat_map(|key| editor.handle(Event::Terminal(TerminalEvent::Key(key))))
+            .collect();
+        // The picker service gives back the items it was given, in order.
+        let items: Vec<PickedItem> = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::PickerOpen {
+                    feed: crate::core::picker::PickerFeed::Items(items),
+                    ..
+                } => Some(items.clone()),
+                _ => None,
+            })
+            .expect("the agents' items")
+            .into_iter()
+            .map(|item| PickedItem {
+                item,
+                matched: Vec::new(),
+            })
+            .collect();
+        let count = u32::try_from(items.len()).expect("few");
+        let id = editor.picker().expect("a picker").id();
+        let _ = editor.handle(Event::Service(ServiceMessage::PickerResults(Box::new(
+            PickerResults {
+                id,
+                items,
+                matched: count,
+                total: count,
+                running: false,
+                note: None,
+            },
+        ))));
+        insta::assert_snapshot!("agent_picker_hostile_names", screen(&editor));
     }
 
     #[test]

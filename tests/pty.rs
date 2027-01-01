@@ -1149,6 +1149,128 @@ fn rejecting_a_turn_restores_the_agents_write_and_keeps_its_commands_change()
 }
 
 #[test]
+fn the_agent_key_and_a_pick_start_the_fake_agent() -> Result<(), Box<dyn Error>> {
+    // Plan more-agents D2: without a default agent, `<Leader>an` opens the picker of agents,
+    // and picking one starts it.
+    let home = home_with_file("f.txt", "original\n")?;
+    let container = fake_container(home.path())?;
+    configure_fake_agent(home.path(), FAKE_AGENT, &container)?;
+    let dir = home.path().display().to_string();
+    let mut guru = Guru::start(home, &[&format!("container://fake{dir}/f.txt")], false)?;
+    guru.wait_for("original")?;
+    guru.type_keys(&format!(":tcd container://fake{dir}\r"))?;
+    guru.type_keys("\\an")?;
+    guru.wait_for("claude-agent-acp")?;
+    guru.type_keys("fake")?;
+    guru.wait_for_gone("claude-agent-acp")?;
+    guru.type_keys("\r")?;
+    guru.wait_for("fake #1: ready")?;
+    guru.type_keys(":qa!\r")?;
+    assert_eq!(guru.wait_exit()?, 0);
+    Ok(())
+}
+
+/// A fake ACP agent that, given a prompt, writes `$FAKE_TEXT` and a line break to `f.txt` in
+/// the session's directory and ends the turn once guru answers.
+const WRITING_AGENT: &str = r#"#!/bin/sh
+prompt=
+root=
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/^{[^{]*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      root=$(printf '%s\n' "$line" | sed -n 's/.*"cwd":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      prompt=$id
+      printf '{"jsonrpc":"2.0","id":900,"method":"fs/write_text_file","params":{"sessionId":"s1","path":"%s/f.txt","content":"%s\\n"}}\n' "$root" "$FAKE_TEXT" ;;
+    *'"result"'*)
+      if [ "$id" = 900 ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt"
+      fi ;;
+  esac
+done
+"#;
+
+/// Waits up to ten seconds for `file` to hold `text`.
+fn wait_for_file(file: &Path, text: &str) -> Result<(), Box<dyn Error>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if std::fs::read_to_string(file).is_ok_and(|held| held == text) {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("{} never held {text:?}", file.display()).into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn two_agents_write_one_file_and_one_turn_is_rejected() -> Result<(), Box<dyn Error>> {
+    // Plan more-agents P6: two agents in one project, each writing the same file; the pane
+    // switches between them, and rejecting the first's turn asks, naming the second.
+    use std::os::unix::fs::PermissionsExt;
+    let home = home_with_file("f.txt", "original\n")?;
+    let container = fake_container(home.path())?;
+    let agent = home.path().join("writing-agent");
+    std::fs::write(&agent, WRITING_AGENT)?;
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))?;
+    let config_dir = home.path().join("config/guru");
+    std::fs::create_dir_all(&config_dir)?;
+    let command = format!("{:?}", agent.display().to_string());
+    let table = |name: &str, text: &str| {
+        format!(
+            "[agents.{name}]\ncommand = {command}\nallow_writes = true\nreview = \"on-demand\"\n\
+             environment = {{ FAKE_TEXT = \"{text}\" }}\n"
+        )
+    };
+    std::fs::write(
+        config_dir.join("config.toml"),
+        format!(
+            "{container}{}{}",
+            table("one", "from one"),
+            table("two", "from two")
+        ),
+    )?;
+    let file = home.path().join("f.txt");
+    let dir = home.path().display().to_string();
+    let mut guru = Guru::start(home, &[&format!("container://fake{dir}/f.txt")], false)?;
+    guru.wait_for("original")?;
+    guru.type_keys(&format!(":tcd container://fake{dir}\r"))?;
+    for (name, session) in [("one", 1), ("two", 2)] {
+        guru.type_keys(&format!(":Agent new {name}\r"))?;
+        guru.wait_for(&format!("{name} #{session}: ready"))?;
+        guru.type_keys("iwrite it")?;
+        guru.wait_for("write it")?;
+        guru.type_keys("\x1b")?;
+        guru.wait_for_gone("-- INSERT --")?;
+        guru.type_keys("\r")?;
+        guru.wait_for(&format!("from {name}"))?;
+        // The agent's write is answered once it is saved.
+        wait_for_file(&file, &format!("from {name}\n"))?;
+        guru.wait_for(&format!("{name} #{session}: ready"))?;
+    }
+    // The first agent's transcript says who wrote the file since its turn.
+    guru.type_keys(":Agent show one\r")?;
+    guru.wait_for("two #2 wrote")?;
+    guru.type_keys(":Agent reject\r")?;
+    guru.wait_for("two #2 wrote it since")?;
+    guru.type_keys("r")?;
+    guru.wait_for("restored")?;
+    guru.wait_for("original")?;
+    wait_for_file(&file, "original\n")?;
+    // The second agent's transcript is still there to switch to.
+    guru.type_keys(":Agent show two\r")?;
+    guru.wait_for("two #2: ready")?;
+    guru.type_keys(":qa!\r")?;
+    assert_eq!(guru.wait_exit()?, 0);
+    Ok(())
+}
+
+#[test]
 fn an_agent_is_never_started_in_a_local_folder() -> Result<(), Box<dyn Error>> {
     // Plan agent-protection E1: the agent's program would leave a marker if it ran.
     let home = home_with_file("f.txt", "original\n")?;

@@ -14,6 +14,7 @@
 //! `[statusline]`.
 
 mod agents;
+mod gateways;
 mod lsp;
 mod presentation;
 mod project;
@@ -158,6 +159,9 @@ pub struct Config {
     pub remote: RemoteConfig,
     /// The AI agents: the presets and `[agents.<name>]` (design §16.1).
     pub agents: crate::core::agent::config::AgentsConfig,
+    /// The keys of the gateways agents' models come through (`[gateways.<name>]`, plan
+    /// more-agents D11). Its `Debug` shows no key.
+    pub gateways: crate::core::agent::gateway::GatewaysConfig,
     /// Registers are kept between sessions (`[persist] registers`, design §18).
     pub persist_registers: bool,
 }
@@ -212,6 +216,7 @@ impl Default for Config {
             git: GitSettings::default(),
             remote: RemoteConfig::default(),
             agents: crate::core::agent::config::AgentsConfig::default(),
+            gateways: crate::core::agent::gateway::GatewaysConfig::default(),
             persist_registers: true,
         }
     }
@@ -504,6 +509,7 @@ const KNOWN_KEYS: &[&str] = &[
     "container",
     "editor",
     "files",
+    "gateways",
     "git",
     "grep",
     "keymap",
@@ -921,9 +927,16 @@ pub(super) fn parse_unmerged(text: &str, file: &str) -> (Config, Vec<ConfigError
         })
         .collect();
     config.lsp = LspConfig::new(&servers, &languages);
-    if top.contains_key("agents") {
-        let agents = agents::parse_agents(text, &invalid, &mut errors);
-        config.agents = crate::core::agent::config::AgentsConfig::new(&agents);
+    if top.contains_key("gateways") {
+        config.gateways = gateways::parse_gateways(text, &invalid, &mut errors);
+    }
+    if top.contains_key("agents") || top.contains_key("gateways") {
+        let agents = if top.contains_key("agents") {
+            agents::parse_agents(text, &invalid, &mut errors)
+        } else {
+            Vec::new()
+        };
+        config.agents = crate::core::agent::config::AgentsConfig::new(&agents, &config.gateways);
     }
 
     if top.contains_key("log") {
@@ -1240,6 +1253,7 @@ mod tests {
             ("make", "make"),
             ("languages.x", "languages"),
             ("agents.x", "agents"),
+            ("gateways.openrouter", "gateways"),
             ("language_servers.x", "language_servers"),
         ];
         let mut probed = 0;

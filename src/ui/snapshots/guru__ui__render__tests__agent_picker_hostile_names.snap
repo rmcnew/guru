@@ -1,0 +1,19 @@
+---
+source: src/ui/render.rs
+expression: screen(&editor)
+---
+fn main() {}                                                                                                                                
+~      ┌ Agents ──────────────────────────────────────────────── 7/7 ┐┌ antigravity  agy acp ───────────────────────────────────────┐       
+~      │>                                                            ││                                                             │       
+~      │>antigravity  agy acp                                        ││                                                             │       
+~      │ claude       claude-agent-acp                               ││                                                             │       
+~      │ codex        codex-acp                                      ││                                                             │       
+~      │ copilot      copilot --acp --stdio                          ││                                                             │       
+~      │ kimi         kimi acp                                       ││                                                             │       
+~      │ openrouter   claude-agent-acp via OpenRouter (needs api_key)││                                                             │       
+~      │ evil         ag^[[2Jent<202e>exe                            ││                                                             │       
+~      │                                                             ││                                                             │       
+~      └─────────────────────────────────────────────────────────────┘└─────────────────────────────────────────────────────────────┘       
+ NORMAL container://test main.rs                                                                      rust  utf-8[unix]  1,1            All 
+"container://test/test/main.rs" 1L, 12B                                                                                                     
+cursor: 10,2

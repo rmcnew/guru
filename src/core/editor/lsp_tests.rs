@@ -1792,7 +1792,7 @@ fn a_save_before_an_agent_prompt_is_formatted_and_an_agent_s_write_is_not() {
     let mut editor = formatting_on_save_in("a  =  1\n", env.clone());
     let _ = keys(&mut editor, "A;<Esc>");
     let _ = keys(&mut editor, ":cd container://test/test<CR>");
-    let _ = keys(&mut editor, ":Agent new<CR>");
+    let _ = keys(&mut editor, ":Agent new claude<CR>");
     let _ = agent(
         &mut editor,
         AgentEvent::Started {

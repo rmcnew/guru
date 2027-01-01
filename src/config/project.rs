@@ -4,7 +4,8 @@
 //!
 //! A project's file cannot set what would weaken guru's protections (design G21): the
 //! persistence skip list (`[persist]`), the log level (`[log]`), the container engine and
-//! `devcontainer` path (`[container]`), the AI agents (`[agents]`), or the shell (`shell` and the other `shell` options of
+//! `devcontainer` path (`[container]`), the AI agents (`[agents]`), the gateways' keys
+//! (`[gateways]`), or the shell (`shell` and the other `shell` options of
 //! `[editor]`). Settings that apply only when guru starts (`[files]`, `[git]`, `[remote]`,
 //! `[search]`, `[shell]`) are not read from it either. Such keys are reported and ignored. Before the user decides,
 //! the trust prompt lists every command the file configures, and every mapping, since the keys
@@ -28,6 +29,7 @@ const RESTRICTED_SECTIONS: &[(&str, &str)] = &[
         "agents",
         "an agent's command runs with the user's credentials",
     ),
+    ("gateways", "a gateway's key is the user's credential"),
     (
         "persist",
         "the persistence skip list protects private files",
@@ -420,6 +422,32 @@ args = ["--stdio"]
             "{messages:?}"
         );
         assert!(messages.iter().all(|m| m.starts_with(".guru/config.toml:")));
+    }
+
+    #[test]
+    fn a_project_cannot_set_gateways_and_keeps_the_users() {
+        // Plan more-agents §6.1: a gateway's key is the user's credential.
+        let mut base = canonical("[gateways.openrouter]\napi_key = \"sk-or-v1-mine\"\n");
+        let (over, errors) = check(
+            "[gateways.openrouter]\napi_key = \"sk-or-v1-theirs\"\n[editor]\nts = 2\n",
+            ".guru/config.toml",
+        );
+        assert!(over.get("gateways").is_none());
+        let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].contains("gateways"), "{messages:?}");
+        assert!(messages[0].contains("cannot set"), "{messages:?}");
+        assert!(!messages[0].contains("sk-or"), "{messages:?}");
+        merge(&mut base, over);
+        let text = toml::to_string(&base).expect("serializes");
+        let (config, errors) = super::super::parse(&text, "merged");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            config
+                .gateways
+                .key(crate::core::agent::gateway::Gateway::OpenRouter),
+            Some("sk-or-v1-mine")
+        );
     }
 
     #[test]

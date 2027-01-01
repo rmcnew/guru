@@ -185,6 +185,14 @@ command = "rust-analyzer"
 args = []
 [agents.claude]
 command = "claude-agent-acp"
+[agents.claude-or]
+preset = "claude"
+gateway = "openrouter"
+model = "~anthropic/claude-sonnet-latest"
+sign_in = ["claude", "login"]
+environment = { EMPTY = "" }
+[gateways.openrouter]
+api_key = "sk-or-v1-0123"
 [grep]
 error_formats = ["gcc"]
 "#;

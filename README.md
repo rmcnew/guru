@@ -33,14 +33,17 @@ attach`, or `:Container up` for a Dev Container), shell commands, `:grep`, `:mak
 language servers run there, and it asks for SSH passwords and passphrases on its command line.
 Started without files in a project with a `devcontainer.json`, it offers to start that Dev
 Container and open the project inside it (`:Container detect` asks again).
-It hosts AI coding agents that speak the Agent Client Protocol, such as Claude
-(`claude-agent-acp`) and Google Antigravity (`agy acp`), in a pane beside your files
-(`:Agent`, `<Leader>aa`): the agent runs in the project's devcontainer or on an SSH host,
-never on your own machine, and only once guru has checked that the place cannot reach your
-machine; it reads your buffers with their unsaved changes, and writes files and runs commands
-only when you allow it;
-each turn's changes are saved, can be reviewed in diff mode, and can be rejected
-(`:help agent`). `:help` documents every command, option, key, and configuration key; the
+It hosts AI coding agents that speak the Agent Client Protocol in a pane beside your files
+(`:Agent new {name}`, or `<Leader>an` to pick one): Google Antigravity (`agy acp`), Anthropic's
+Claude (`claude-agent-acp`), OpenAI's Codex (`codex-acp`), GitHub Copilot CLI
+(`copilot --acp`), Moonshot AI's Kimi Code (`kimi acp`), and Claude with its models from
+OpenRouter, or any other agent you configure. An agent runs in the project's devcontainer or on
+an SSH host, never on your own machine, and only once guru has checked that the place cannot
+reach your machine; it reads your buffers with their unsaved changes, and writes files and runs
+commands only when you allow it;
+each turn's changes are saved, can be reviewed in diff mode, and can be rejected. Several
+agents can work in one project at once, each tab page showing its own, and no agent's unsaved
+change, or yours, is replaced without a question (`:help agent`). `:help` documents every command, option, key, and configuration key; the
 remaining planned features (hex editing) are described in the
 [implementation plan](plans/completed/implementation_plan_2026-12-16.md).
 

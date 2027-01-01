@@ -104,6 +104,19 @@ fn text_conversions_return_errors_and_log_violations() {
 }
 
 #[test]
+fn an_empty_gateway_key_gives_no_variables_and_is_logged() {
+    // Plan more-agents §6.7: the configuration gives no agent an empty key.
+    use guru::core::agent::gateway::{Gateway, GatewayStyle, variables};
+    let log = Captured::default();
+    let _guard = log.install();
+    assert_eq!(
+        variables(Gateway::OpenRouter, GatewayStyle::Anthropic, "", Some("m")),
+        Vec::<(String, String)>::new()
+    );
+    log.take_violation("gateway::variables");
+}
+
+#[test]
 fn an_lsp_position_outside_the_text_is_clamped_and_logged() {
     use guru::core::lsp::position::{PositionEncoding, to_lsp};
     use guru::core::text::{ByteCol, Position};

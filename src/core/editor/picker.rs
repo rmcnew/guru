@@ -97,6 +97,7 @@ impl Editor {
             | PickerSource::Outline
             | PickerSource::CodeActions
             | PickerSource::AgentSessions
+            | PickerSource::Agents
             | PickerSource::DevcontainerConfigs => PickerFeed::Items(Vec::new()),
         };
         self.close_picker();
@@ -307,6 +308,7 @@ impl Editor {
                     | PickTarget::Help(_)
                     | PickTarget::CodeAction(_)
                     | PickTarget::AgentSession(_)
+                    | PickTarget::Agent(_)
                     | PickTarget::DevcontainerConfig(_) => {
                         return None;
                     }
@@ -521,6 +523,7 @@ impl Editor {
             | PickTarget::Help(_)
             | PickTarget::CodeAction(_)
             | PickTarget::AgentSession(_)
+            | PickTarget::Agent(_)
             | PickTarget::DevcontainerConfig(_) => Preview {
                 id,
                 ..Preview::default()
@@ -642,6 +645,7 @@ impl Editor {
             }
             PickTarget::CodeAction(index) => self.code_action_picked(index),
             PickTarget::AgentSession(id) => self.agent_session_picked(id),
+            PickTarget::Agent(name) => self.agent_new(&name),
             PickTarget::DevcontainerConfig(index) => self.devcontainer_config_picked(index),
         }
         self.redraw = true;

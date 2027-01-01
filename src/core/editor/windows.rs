@@ -41,6 +41,8 @@ pub(super) struct TabPage {
     pub(super) tree: Option<BufferId>,
     /// The tab page's diff mode (`:help diff`: each tab page has its own).
     pub(super) diff: super::diff::DiffGroup,
+    /// The agent session the tab page's pane shows, or showed last (plan more-agents D15).
+    pub(super) agent_shown: Option<crate::core::agent::protocol::SessionId>,
 }
 
 impl TabPage {
@@ -53,6 +55,7 @@ impl TabPage {
             cwd: None,
             tree: None,
             diff: super::diff::DiffGroup::default(),
+            agent_shown: None,
         }
     }
 }
@@ -1050,6 +1053,9 @@ impl Editor {
         let mut old = std::mem::replace(&mut self.tab, TabPage::new(id, width, height));
         // The new tab page starts in the old one's directory (Vim's `win_new_tabpage()`).
         self.tab.cwd.clone_from(&old.cwd);
+        // It shows the agent session its window holds, if any: `:tab split` in the pane keeps
+        // showing that session.
+        self.tab.agent_shown = self.agents.session_of_buffer(self.window.buffer());
         old.windows.insert(old.current, old_window);
         // The old tab page joins the others where it was; the new one belongs at `index`.
         self.other_tabs

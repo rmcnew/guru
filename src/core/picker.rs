@@ -57,6 +57,8 @@ pub enum PickerSource {
     CodeActions,
     /// The agent sessions (`:Agent sessions`).
     AgentSessions,
+    /// The agents there are, to start one (`:Agent agents`).
+    Agents,
     /// The configurations of the devcontainer offered (plan `feature-devcontainer-detection`).
     DevcontainerConfigs,
 }
@@ -89,6 +91,7 @@ impl PickerSource {
             Self::Outline => "outline",
             Self::CodeActions => "code actions",
             Self::AgentSessions => "agent sessions",
+            Self::Agents => "agents",
             Self::DevcontainerConfigs => "devcontainer configurations",
         }
     }
@@ -124,6 +127,7 @@ impl PickerSource {
             Self::Outline => "Symbols",
             Self::CodeActions => "Code actions",
             Self::AgentSessions => "Agent sessions",
+            Self::Agents => "Agents",
             Self::DevcontainerConfigs => "Devcontainer configurations",
         }
     }
@@ -171,6 +175,8 @@ pub enum PickTarget {
     CodeAction(usize),
     /// Shows agent session `n` in the agent pane.
     AgentSession(u64),
+    /// Starts a session of the agent of this name.
+    Agent(String),
     /// Starts configuration `index` (from 0) of the devcontainer offered.
     DevcontainerConfig(usize),
 }

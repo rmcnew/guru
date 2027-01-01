@@ -97,6 +97,10 @@ shortcoming.
 - An AI agent chat pane supporting multiple providers:
   - Google Antigravity's Gemini models
   - Anthropic's Claude and later models
+  - OpenAI's Codex
+  - GitHub Copilot CLI
+  - Moonshot AI's Kimi Code
+  - Models from OpenRouter, for agents that can take them
 
 ### 2.4 Project status
 
@@ -126,7 +130,9 @@ and an AI agent pane, an Agent Client Protocol client whose agents run in the pr
 environment, which must be a container or an SSH host and never the local machine
 ([`plans/agent-protection_2026-12-31.md`](plans/agent-protection_2026-12-31.md)), with
 permissions, confined paths, commands, and reviewable, rejectable edits
-(`:Agent`); and persistent undo (undo files checked against the file's hash) and the
+(`:Agent`), with no default agent, presets for Antigravity, Claude, Codex, Copilot, Kimi, and
+Claude through OpenRouter, and several agents at once in one project
+([`plans/more-agents_2027-01-01.md`](plans/more-agents_2027-01-01.md)); and persistent undo (undo files checked against the file's hash) and the
 registers, marks, jump and change lists, and last positions kept in the state file, with a
 security review of the whole design
 ([`designs/completed/security_review_2026-12-25.md`](designs/completed/security_review_2026-12-25.md)).
@@ -198,7 +204,8 @@ The layout follows `rust-instructions.md` and design §24.1:
   between core and service) is `core/lsp/`, and project trust is `core/trust.rs`; likewise the
   pure side of Git (the parsers of `git`'s output and the messages) is `core/git/`, and the
   pure side of the agent pane (agent configuration, the messages, the transcript, and where
-  agents may run, `core/agent/placement.rs`) is `core/agent/`, with the pane itself in `core/editor/agent.rs` and `agent_edit.rs`. The
+  agents may run, `core/agent/placement.rs`, and the gateways agents take their models from,
+  `core/agent/gateway.rs`, whose keys `config/gateways.rs` reads) is `core/agent/`, with the pane itself in `core/editor/agent.rs` and `agent_edit.rs`. The
   persistence service (`persist/`) writes the state file, recovery data, and undo files
   (`persist/undo.rs`); the core's side is the state's data (`core/state.rs`), what is restored
   and kept (`core/editor/persisted.rs`), and when undo files are asked for and written

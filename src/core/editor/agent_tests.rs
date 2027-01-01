@@ -7,6 +7,7 @@ use std::sync::Arc;
 use super::Editor;
 use super::tests::{classify, files_config, keys, message_text};
 use crate::core::agent::config::{AgentOverride, AgentsConfig, ReviewPolicy};
+use crate::core::agent::gateway::{Gateway, GatewaysConfig};
 use crate::core::agent::placement::{Acknowledged, AgentHost, Finding, Namespace};
 use crate::core::agent::protocol::{
     AgentCommand, AgentEvent, AgentInfo, AuthMethod, PermissionKind, PermissionOption, Place,
@@ -20,6 +21,9 @@ use crate::core::event::{
     WrittenFile,
 };
 use crate::core::location::{EnvId, EnvPath, Location};
+use crate::core::picker::{
+    PickTarget, PickedItem, PickerFeed, PickerItem, PickerResults, PickerSource,
+};
 use crate::core::text::Text;
 use crate::core::tree::TreeOperation;
 
@@ -53,10 +57,13 @@ fn editor_with(overrides: AgentOverride) -> Editor {
 
 fn config(overrides: AgentOverride) -> EditorConfig {
     EditorConfig {
-        agents: AgentsConfig::new(&[AgentOverride {
-            name: "claude".into(),
-            ..overrides
-        }]),
+        agents: AgentsConfig::new(
+            &[AgentOverride {
+                name: "claude".into(),
+                ..overrides
+            }],
+            &GatewaysConfig::new(),
+        ),
         ..files_config()
     }
 }
@@ -182,7 +189,7 @@ fn ready_on(overrides: AgentOverride, a: &LoadedFile) -> Editor {
     let mut editor = editor_with(overrides);
     let effects = editor.open(vec![located("/test/a.rs")]);
     answer_loads_with(&mut editor, effects, a);
-    let effects = keys(&mut editor, ":Agent new<CR>");
+    let effects = keys(&mut editor, ":Agent new claude<CR>");
     let start = agent_commands(&effects);
     assert!(
         matches!(start.as_slice(), [AgentCommand::Start { session: S, .. }]),
@@ -278,9 +285,245 @@ fn end_turn(editor: &mut Editor, turn: u64) -> Vec<Effect> {
 // -------------------------------------------------------------------------------------------
 
 #[test]
-fn agent_new_starts_the_default_agent_in_the_working_directory() {
+fn agent_new_without_a_name_starts_nothing_and_lists_the_agents() {
+    // Plan more-agents D1: there is no default agent.
     let mut editor = editor_with(AgentOverride::default());
+    let windows = editor.window_ids().len();
+    let buffers = editor.buffers().count();
     let effects = keys(&mut editor, ":Agent new<CR>");
+    assert!(agent_commands(&effects).is_empty());
+    assert_eq!(
+        message_text(&editor),
+        format!(
+            "guru: :Agent new needs an agent: {}",
+            editor.agents.config.names().join(", ")
+        )
+    );
+    assert!(
+        message_text(&editor).starts_with("guru: :Agent new needs an agent: antigravity, claude")
+    );
+    assert_eq!(editor.window_ids().len(), windows);
+    assert_eq!(editor.buffers().count(), buffers);
+    assert!(editor.agents.sessions.is_empty());
+}
+
+#[test]
+fn agent_new_without_a_name_starts_nothing_with_a_session_shown() {
+    // The session shown no longer decides the agent.
+    let mut editor = ready();
+    let effects = keys(&mut editor, ":Agent new<CR>");
+    assert!(agent_commands(&effects).is_empty());
+    assert!(message_text(&editor).starts_with("guru: :Agent new needs an agent: "));
+    assert_eq!(editor.agents.sessions.len(), 1);
+}
+
+/// The items of the picker `effects` open.
+fn picker_items(effects: &[Effect]) -> Vec<PickerItem> {
+    effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::PickerOpen {
+                feed: PickerFeed::Items(items),
+                ..
+            } => Some(items.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Gives the open picker `items` as its results, the first selected.
+fn publish(editor: &mut Editor, items: Vec<PickerItem>) {
+    let id = editor.picker().map(|p| p.id()).expect("a picker");
+    let total = u32::try_from(items.len()).unwrap_or(u32::MAX);
+    let _ = editor.handle(Event::Service(ServiceMessage::PickerResults(Box::new(
+        PickerResults {
+            id,
+            items: items
+                .into_iter()
+                .map(|item| PickedItem {
+                    item,
+                    matched: Vec::new(),
+                })
+                .collect(),
+            matched: total,
+            total,
+            running: false,
+            note: None,
+        },
+    ))));
+}
+
+#[test]
+fn agent_toggle_and_the_agent_keys_without_a_session_open_the_picker_of_agents() {
+    for command in [
+        ":Agent toggle<CR>",
+        ":Agent<CR>",
+        ":Agent agents<CR>",
+        "\\an",
+        "\\aa",
+    ] {
+        let mut editor = editor_with(AgentOverride::default());
+        let effects = keys(&mut editor, command);
+        assert!(agent_commands(&effects).is_empty(), "{command}");
+        assert_eq!(
+            editor.picker().map(|p| p.source()),
+            Some(PickerSource::Agents),
+            "{command}"
+        );
+        let items = picker_items(&effects);
+        let names: Vec<String> = items
+            .iter()
+            .map(|i| match &i.target {
+                PickTarget::Agent(name) => name.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(names, editor.agents.config.names(), "{command}");
+        assert!(
+            items
+                .iter()
+                .any(|i| i.text.starts_with("claude ") && i.text.contains("claude-agent-acp")),
+            "{items:?}"
+        );
+        assert!(editor.agents.sessions.is_empty(), "{command}");
+    }
+}
+
+#[test]
+fn picking_an_agent_starts_it() {
+    let mut editor = editor_with(AgentOverride::default());
+    let effects = keys(&mut editor, "\\an");
+    let items = picker_items(&effects);
+    let antigravity = items
+        .into_iter()
+        .filter(|i| i.target == PickTarget::Agent("antigravity".into()))
+        .collect();
+    publish(&mut editor, antigravity);
+    let effects = keys(&mut editor, "<CR>");
+    assert!(editor.picker().is_none());
+    match agent_commands(&effects).as_slice() {
+        [AgentCommand::Start { session, start }] => {
+            assert_eq!(*session, S);
+            assert_eq!(start.config.name, "antigravity");
+            assert_eq!(start.root, path("/test"));
+        }
+        other => panic!("expected a start, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_picker_of_agents_shows_names_and_commands_visibly() {
+    let mut editor = Editor::new(
+        EditorConfig {
+            agents: AgentsConfig::new(
+                &[AgentOverride {
+                    name: "evil".into(),
+                    command: Some("ag\u{1b}[2Jent".into()),
+                    ..AgentOverride::default()
+                }],
+                &GatewaysConfig::new(),
+            ),
+            ..files_config()
+        },
+        Arc::new(ManualClock::default()),
+    );
+    keys(&mut editor, ":cd container://test/test<CR>");
+    let effects = keys(&mut editor, ":Agent agents<CR>");
+    let items = picker_items(&effects);
+    let evil = items
+        .iter()
+        .find(|i| i.target == PickTarget::Agent("evil".into()))
+        .expect("the agent");
+    assert!(!evil.text.contains('\u{1b}'), "{:?}", evil.text);
+    assert!(evil.text.contains("ag^[[2Jent"), "{:?}", evil.text);
+}
+
+#[test]
+fn an_agent_whose_gateway_has_no_key_starts_nothing_and_says_so() {
+    let mut editor = editor_with(AgentOverride::default());
+    let buffers = editor.buffers().count();
+    let effects = keys(&mut editor, ":Agent new openrouter<CR>");
+    assert!(agent_commands(&effects).is_empty());
+    assert_eq!(
+        message_text(&editor),
+        "guru: agent openrouter needs api_key in [gateways.openrouter]"
+    );
+    assert_eq!(editor.buffers().count(), buffers);
+    assert!(editor.agents.sessions.is_empty());
+    // The picker says so before the agent is chosen.
+    let effects = keys(&mut editor, ":Agent agents<CR>");
+    let items = picker_items(&effects);
+    let openrouter = items
+        .iter()
+        .find(|i| i.target == PickTarget::Agent("openrouter".into()))
+        .expect("the preset");
+    assert!(
+        openrouter
+            .text
+            .ends_with("claude-agent-acp via OpenRouter (needs api_key)"),
+        "{:?}",
+        openrouter.text
+    );
+}
+
+#[test]
+fn a_key_set_by_config_reload_lets_the_gateways_agent_start() {
+    let mut editor = editor_with(AgentOverride::default());
+    keys(&mut editor, ":Agent new openrouter<CR>");
+    assert!(editor.agents.sessions.is_empty());
+    // `[gateways.openrouter] api_key = "sk-or-v1-secret"`, as the configuration service
+    // builds it (the layer rules keep it out of the core).
+    let gateways = GatewaysConfig::new().with_key(Gateway::OpenRouter, "sk-or-v1-secret");
+    let update = crate::core::event::ConfigUpdate {
+        options: Vec::new(),
+        leader: crate::core::keymap::KeyInput::char('\\'),
+        mappings: Vec::new(),
+        presentation: Default::default(),
+        quickfix: Default::default(),
+        lsp: Default::default(),
+        agents: AgentsConfig::new(&[], &gateways),
+        errors: Vec::new(),
+    };
+    let _ = editor.handle(Event::Service(ServiceMessage::ConfigLoaded(Box::new(
+        update,
+    ))));
+    let effects = keys(&mut editor, ":Agent agents<CR>");
+    let items = picker_items(&effects);
+    assert!(
+        items
+            .iter()
+            .any(|i| i.text.ends_with("claude-agent-acp via OpenRouter")),
+        "{items:?}"
+    );
+    keys(&mut editor, "<Esc>");
+    let effects = keys(&mut editor, ":Agent new openrouter<CR>");
+    match agent_commands(&effects).as_slice() {
+        [AgentCommand::Start { start, .. }] => {
+            assert!(
+                start
+                    .config
+                    .environment
+                    .contains(&("ANTHROPIC_AUTH_TOKEN".into(), "sk-or-v1-secret".into()))
+            );
+        }
+        other => panic!("expected a start, got {other:?}"),
+    }
+    // The key is in no message or transcript.
+    assert!(!message_text(&editor).contains("sk-or"));
+    assert!(!transcript(&editor).contains("sk-or"));
+}
+
+#[test]
+fn agent_new_completes_agent_names() {
+    let mut editor = editor_with(AgentOverride::default());
+    keys(&mut editor, ":Agent new co<Tab>");
+    assert_eq!(editor.command_line, "Agent new codex");
+}
+
+#[test]
+fn agent_new_starts_the_named_agent_in_the_working_directory() {
+    let mut editor = editor_with(AgentOverride::default());
+    let effects = keys(&mut editor, ":Agent new claude<CR>");
     match agent_commands(&effects).as_slice() {
         [AgentCommand::Start { session, start }] => {
             assert_eq!(*session, S);
@@ -316,12 +559,14 @@ fn agent_new_in_a_local_directory_is_refused_and_starts_nothing() {
     let windows = editor.window_ids().len();
     let buffers = editor.buffers().count();
     for command in [
-        ":Agent new<CR>",
+        ":Agent agents<CR>",
         ":Agent toggle<CR>",
+        "\\an",
         ":Agent new claude<CR>",
     ] {
         let effects = keys(&mut editor, command);
         assert!(agent_commands(&effects).is_empty(), "{command}");
+        assert!(editor.picker().is_none(), "{command}");
         assert_eq!(
             message_text(&editor),
             "guru: agents run only in a devcontainer or on an SSH host: open the project with \
@@ -334,7 +579,7 @@ fn agent_new_in_a_local_directory_is_refused_and_starts_nothing() {
     }
     // Nothing was numbered: the first session that starts is session 1.
     keys(&mut editor, ":cd container://test/test<CR>");
-    let effects = keys(&mut editor, ":Agent new<CR>");
+    let effects = keys(&mut editor, ":Agent new claude<CR>");
     assert!(
         matches!(
             agent_commands(&effects).as_slice(),
@@ -350,7 +595,7 @@ fn agent_new_in_a_local_directory_says_how_to_move_to_the_remote_file() {
     let mut editor = local_editor();
     let effects = editor.open(vec![located("/test/src/a.rs")]);
     answer_loads(&mut editor, effects);
-    let effects = keys(&mut editor, ":Agent new<CR>");
+    let effects = keys(&mut editor, ":Agent new claude<CR>");
     assert!(agent_commands(&effects).is_empty());
     assert_eq!(
         message_text(&editor),
@@ -407,7 +652,7 @@ fn the_header_names_the_agent_session_and_state() {
 #[test]
 fn a_failed_start_is_shown() {
     let mut editor = editor_with(AgentOverride::default());
-    keys(&mut editor, ":Agent new<CR>");
+    keys(&mut editor, ":Agent new claude<CR>");
     send(
         &mut editor,
         AgentEvent::StartFailed {
@@ -951,7 +1196,7 @@ fn a_turn_that_wrote_asks_for_review_when_it_ends() {
         .filter_map(|b| editor.buffer(b).map(|b| b.display_name()))
         .collect();
     assert!(
-        names.iter().any(|n| n == "[before turn 1] a.rs"),
+        names.iter().any(|n| n == "[before claude #1 turn 1] a.rs"),
         "{names:?}"
     );
 }
@@ -1184,17 +1429,315 @@ fn a_terminal_sign_in_hands_over_the_terminal_without_showing_the_environment() 
     );
     assert!(!format!("{job:?}").contains("s3cr3t"));
     assert!(!transcript(&editor).contains("s3cr3t"));
-    // Once the sign-in ends, the session opens again.
-    let effects = editor.handle(Event::Service(ServiceMessage::ShellDone {
-        id: job.id,
-        result: Ok(crate::core::event::ShellOutcome::default()),
-    }));
-    assert!(
-        agent_commands(&effects).contains(&AgentCommand::Authenticate {
+    // Once the sign-in succeeds, the session opens again, without a restart.
+    let effects = shell_done(&mut editor, job.id, Ok(exited(0)));
+    assert_eq!(
+        agent_commands(&effects),
+        [AgentCommand::Authenticate {
             session: S,
             method: "login".into(),
-        })
+        }]
     );
+}
+
+/// A shell command's outcome: it exited with `code`.
+fn exited(code: i32) -> crate::core::event::ShellOutcome {
+    crate::core::event::ShellOutcome {
+        code: Some(code),
+        ..crate::core::event::ShellOutcome::default()
+    }
+}
+
+fn shell_done(
+    editor: &mut Editor,
+    id: u64,
+    result: Result<crate::core::event::ShellOutcome, String>,
+) -> Vec<Effect> {
+    editor.handle(Event::Service(ServiceMessage::ShellDone { id, result }))
+}
+
+/// The shell job `effects` start.
+fn shell_job(effects: &[Effect]) -> crate::core::event::ShellJob {
+    effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::RunShell(job) => Some((**job).clone()),
+            _ => None,
+        })
+        .expect("a shell job")
+}
+
+/// A sign-in method that runs `claude-agent-acp --login` in the terminal.
+fn terminal_method() -> AuthMethod {
+    AuthMethod {
+        id: "login".into(),
+        name: "Log in".into(),
+        description: None,
+        terminal_args: Some(vec!["--login".into()]),
+        terminal_env: Vec::new(),
+    }
+}
+
+/// An agent that needs a sign-in and offers `methods`.
+fn needs_sign_in(editor: &mut Editor, methods: Vec<AuthMethod>) {
+    send(
+        editor,
+        AgentEvent::AuthRequired {
+            session: S,
+            methods,
+            command: vec!["claude-agent-acp".into()],
+        },
+    );
+}
+
+#[test]
+fn a_sign_in_that_does_not_succeed_sends_nothing_and_restarts_nothing() {
+    // Plan more-agents D22: exit status 1, a signal, `CTRL-C`, and a program that could not
+    // run.
+    for how in ["status", "signal", "interrupt", "missing"] {
+        let mut editor = ready();
+        needs_sign_in(&mut editor, vec![terminal_method()]);
+        let job = shell_job(&keys(&mut editor, "1"));
+        let effects = match how {
+            "status" => shell_done(&mut editor, job.id, Ok(exited(1))),
+            "signal" => shell_done(
+                &mut editor,
+                job.id,
+                Ok(crate::core::event::ShellOutcome {
+                    signal: Some(9),
+                    ..crate::core::event::ShellOutcome::default()
+                }),
+            ),
+            "interrupt" => {
+                let mut effects = keys(&mut editor, "<C-c>");
+                effects.extend(shell_done(&mut editor, job.id, Ok(exited(130))));
+                effects
+            }
+            _ => shell_done(&mut editor, job.id, Err("sh: no such program".into())),
+        };
+        assert_eq!(agent_commands(&effects), [], "{how}");
+        let text = transcript(&editor);
+        let expected = match how {
+            "status" => "the sign-in did not finish (exit status 1); :Agent login tries again",
+            "signal" => "the sign-in did not finish (signal 9); :Agent login tries again",
+            "interrupt" => "the sign-in did not finish (interrupted); :Agent login tries again",
+            _ => "the sign-in did not finish (sh: no such program); :Agent login tries again",
+        };
+        assert!(text.contains(expected), "{how}: {text}");
+        assert_eq!(
+            editor.agents.session(S).map(|s| s.state.clone()),
+            Some(super::agent::SessionState::SigningIn),
+            "{how}"
+        );
+    }
+}
+
+#[test]
+fn the_sign_in_question_offers_the_sign_in_command_and_restarts_after_it() {
+    // An agent that offers no method, as Copilot's ACP server, but has `sign_in`.
+    let mut editor = ready_with(AgentOverride {
+        sign_in: Some(vec!["claude".into(), "login".into()]),
+        environment: Some(vec![("API_KEY".into(), "s3cr3t".into())]),
+        ..AgentOverride::default()
+    });
+    needs_sign_in(&mut editor, Vec::new());
+    assert_eq!(choices(&editor), ["Later", "1 claude login"]);
+    assert!(
+        editor
+            .prompt()
+            .is_some_and(|p| p.message.contains("1: claude login (in the terminal)")),
+        "{:?}",
+        editor.prompt()
+    );
+    let job = shell_job(&keys(&mut editor, "1"));
+    assert_eq!(job.command.as_deref(), Some("claude login"));
+    assert_eq!(job.cwd, Some(path("/test")));
+    assert_eq!(job.env, test_env());
+    assert_eq!(
+        job.environment,
+        [("API_KEY".to_string(), "s3cr3t".to_string())]
+    );
+    let effects = shell_done(&mut editor, job.id, Ok(exited(0)));
+    let commands = agent_commands(&effects);
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, AgentCommand::Start { session: S, .. })),
+        "{commands:?}"
+    );
+    assert!(transcript(&editor).contains("signed in"));
+}
+
+#[test]
+fn the_sign_in_question_lists_the_agents_methods_before_the_sign_in_command() {
+    let mut editor = ready_with(AgentOverride {
+        sign_in: Some(vec!["claude".into(), "login".into()]),
+        ..AgentOverride::default()
+    });
+    needs_sign_in(&mut editor, vec![terminal_method()]);
+    assert_eq!(choices(&editor), ["Later", "1 Log in", "2 claude login"]);
+    keys(&mut editor, "l");
+    assert!(transcript(&editor).contains("not signed in; :Agent login signs you in"));
+}
+
+#[test]
+fn agent_login_runs_the_terminal_method_and_restarts() {
+    let mut editor = ready();
+    send(
+        &mut editor,
+        AgentEvent::Started {
+            session: S,
+            info: Box::new(AgentInfo {
+                session_id: "s-1".into(),
+                auth_methods: vec![terminal_method()],
+                ..AgentInfo::default()
+            }),
+        },
+    );
+    let job = shell_job(&keys(&mut editor, ":Agent login<CR>"));
+    assert_eq!(job.command.as_deref(), Some("claude-agent-acp --login"));
+    let effects = shell_done(&mut editor, job.id, Ok(exited(0)));
+    let commands = agent_commands(&effects);
+    // A running agent stops and starts again, continuing its conversation.
+    assert!(
+        commands.contains(&AgentCommand::Stop { session: S }),
+        "{commands:?}"
+    );
+    assert!(
+        commands.iter().any(|c| matches!(
+            c,
+            AgentCommand::Start { start, .. } if start.resume.as_deref() == Some("s-1")
+        )),
+        "{commands:?}"
+    );
+}
+
+#[test]
+fn agent_login_runs_sign_in_when_the_agent_offers_no_terminal_method() {
+    let mut editor = ready_with(AgentOverride {
+        sign_in: Some(vec!["claude".into(), "login".into()]),
+        ..AgentOverride::default()
+    });
+    let job = shell_job(&keys(&mut editor, ":Agent login<CR>"));
+    assert_eq!(job.command.as_deref(), Some("claude login"));
+}
+
+#[test]
+fn agent_login_without_a_way_to_sign_in_says_how_to_set_one() {
+    let mut editor = ready();
+    let effects = keys(&mut editor, ":Agent login<CR>");
+    assert!(effects.iter().all(|e| !matches!(e, Effect::RunShell(_))));
+    assert_eq!(
+        message_text(&editor),
+        "guru: agent claude has no sign-in program: set sign_in in [agents.claude]"
+    );
+}
+
+#[test]
+fn agent_login_is_refused_while_starting_working_or_running_a_command() {
+    let sign_in = || AgentOverride {
+        sign_in: Some(vec!["claude".into(), "login".into()]),
+        ..AgentOverride::default()
+    };
+    // Starting.
+    let mut editor = editor_with(sign_in());
+    keys(&mut editor, ":Agent new claude<CR>");
+    let effects = keys(&mut editor, ":Agent login<CR>");
+    assert!(effects.iter().all(|e| !matches!(e, Effect::RunShell(_))));
+    assert!(message_text(&editor).starts_with("guru: the agent is starting"));
+    // A turn runs.
+    let mut editor = ready_with(sign_in());
+    send_prompt(&mut editor, "go");
+    let effects = keys(&mut editor, ":Agent login<CR>");
+    assert!(effects.iter().all(|e| !matches!(e, Effect::RunShell(_))));
+    assert_eq!(
+        message_text(&editor),
+        "guru: the agent is working; :Agent cancel stops it"
+    );
+    // A shell command runs.
+    let mut editor = ready_with(sign_in());
+    let first = shell_job(&keys(&mut editor, ":Agent login<CR>"));
+    // Keys typed while the terminal is handed over wait for it; a mapping could still run
+    // the command.
+    editor.ex_agent("login", None);
+    let effects = std::mem::take(&mut editor.effects);
+    assert!(effects.iter().all(|e| !matches!(e, Effect::RunShell(_))));
+    assert_eq!(
+        message_text(&editor),
+        "guru: a shell command is already running"
+    );
+    shell_done(&mut editor, first.id, Ok(exited(1)));
+}
+
+#[test]
+fn agent_login_answers_the_waiting_sign_in_question() {
+    let mut editor = ready_with(AgentOverride {
+        sign_in: Some(vec!["claude".into(), "login".into()]),
+        ..AgentOverride::default()
+    });
+    needs_sign_in(&mut editor, Vec::new());
+    assert!(editor.prompt().is_some());
+    // As from a mapping: keys typed now would answer the question.
+    editor.ex_agent("login", None);
+    let job = shell_job(&std::mem::take(&mut editor.effects));
+    assert_eq!(job.command.as_deref(), Some("claude login"));
+    assert!(editor.prompt().is_none());
+    assert!(
+        !editor
+            .agents
+            .questions
+            .iter()
+            .any(|q| matches!(q, super::agent::Question::SignIn { .. }))
+    );
+}
+
+#[test]
+fn agent_login_on_a_failed_session_starts_it_after_success() {
+    let mut editor = editor_with(AgentOverride {
+        sign_in: Some(vec!["claude".into(), "login".into()]),
+        ..AgentOverride::default()
+    });
+    keys(&mut editor, ":Agent new claude<CR>");
+    send(
+        &mut editor,
+        AgentEvent::StartFailed {
+            session: S,
+            error: "not signed in".into(),
+            details: Vec::new(),
+        },
+    );
+    let job = shell_job(&keys(&mut editor, ":Agent login<CR>"));
+    let effects = shell_done(&mut editor, job.id, Ok(exited(0)));
+    assert!(matches!(
+        agent_commands(&effects).as_slice(),
+        [AgentCommand::Start { session: S, start }] if start.resume.is_none()
+    ));
+}
+
+#[test]
+fn a_sign_in_on_an_ssh_host_gets_no_environment() {
+    let mut editor = Editor::new(
+        config(AgentOverride {
+            sign_in: Some(vec!["claude".into(), "login".into()]),
+            environment: Some(vec![("API_KEY".into(), "s3cr3t".into())]),
+            ..AgentOverride::default()
+        }),
+        Arc::new(ManualClock::default()),
+    );
+    keys(&mut editor, ":cd ssh://host/test<CR>");
+    let effects = keys(&mut editor, ":Agent new claude<CR>");
+    assert!(
+        matches!(
+            agent_commands(&effects).as_slice(),
+            [AgentCommand::Start { session: S, .. }]
+        ),
+        "{effects:?}"
+    );
+    needs_sign_in(&mut editor, Vec::new());
+    let job = shell_job(&keys(&mut editor, "1"));
+    assert_eq!(job.command.as_deref(), Some("claude login"));
+    assert_eq!(job.environment, []);
+    assert!(transcript(&editor).contains("stays off the sign-in on an SSH host"));
 }
 
 #[test]
@@ -1232,6 +1775,8 @@ fn agent_commands_complete() {
     assert_eq!(editor.command_line(), "Agent review");
     keys(&mut editor, "<C-u>Agent new <Tab>");
     assert_eq!(editor.command_line(), "Agent new antigravity");
+    keys(&mut editor, "<C-u>Agent lo<Tab>");
+    assert_eq!(editor.command_line(), "Agent login");
 }
 
 #[test]
@@ -1933,7 +2478,7 @@ fn clean_starts_of_two_sessions_both_send() {
     let effects = keys(&mut editor, "s");
     let first = writes(&effects);
     let s2 = SessionId(2);
-    keys(&mut editor, ":Agent new<CR>");
+    keys(&mut editor, ":Agent new claude<CR>");
     send(
         &mut editor,
         AgentEvent::Started {
@@ -2039,11 +2584,14 @@ fn a_reloaded_configuration_applies_to_new_sessions() {
         presentation: Default::default(),
         quickfix: Default::default(),
         lsp: crate::core::lsp::config::LspConfig::default(),
-        agents: AgentsConfig::new(&[AgentOverride {
-            name: "extra".into(),
-            command: Some("extra-agent".into()),
-            ..AgentOverride::default()
-        }]),
+        agents: AgentsConfig::new(
+            &[AgentOverride {
+                name: "extra".into(),
+                command: Some("extra-agent".into()),
+                ..AgentOverride::default()
+            }],
+            &GatewaysConfig::new(),
+        ),
         errors: Vec::new(),
     };
     editor.handle(Event::Service(ServiceMessage::ConfigLoaded(Box::new(
@@ -2135,7 +2683,7 @@ fn host_question(editor: &mut Editor, container_id: &str, findings: Vec<Finding>
 /// An editor whose agent's container the service asks about.
 fn asked(findings: Vec<Finding>) -> Editor {
     let mut editor = editor_with(AgentOverride::default());
-    keys(&mut editor, ":Agent new<CR>");
+    keys(&mut editor, ":Agent new claude<CR>");
     host_question(&mut editor, CONTAINER_ID, findings);
     editor
 }
@@ -2191,7 +2739,7 @@ fn the_host_question_lists_fewer_findings_on_a_short_screen() {
         width: 80,
         height: 8,
     }));
-    keys(&mut editor, ":Agent new<CR>");
+    keys(&mut editor, ":Agent new claude<CR>");
     host_question(&mut editor, CONTAINER_ID, (0..6).map(host_files).collect());
     let message = prompt_message(&editor);
     // Eight rows: the container's line, the last line, and the choices leave four.
@@ -2234,7 +2782,7 @@ fn starting_anyway_is_remembered_for_the_container_s_id() {
         start_of(&effects).and_then(|s| s.acknowledged),
         acknowledged
     );
-    let effects = keys(&mut editor, ":Agent new<CR>");
+    let effects = keys(&mut editor, ":Agent new claude<CR>");
     assert_eq!(
         start_of(&effects).and_then(|s| s.acknowledged),
         acknowledged
@@ -2259,7 +2807,7 @@ fn a_container_made_again_is_asked_about_again() {
 fn stop_and_restart_remove_a_waiting_host_question() {
     for command in ["stop", "restart"] {
         let mut editor = editor_with(AgentOverride::default());
-        keys(&mut editor, ":Agent new<CR>");
+        keys(&mut editor, ":Agent new claude<CR>");
         // The question arrives while a command line is typed: it waits.
         keys(&mut editor, &format!(":Agent {command}"));
         host_question(&mut editor, CONTAINER_ID, vec![Finding::Privileged]);
@@ -2293,7 +2841,7 @@ fn a_late_answer_or_question_is_ignored() {
 #[test]
 fn a_refused_container_lists_its_findings_in_the_transcript() {
     let mut editor = editor_with(AgentOverride::default());
-    keys(&mut editor, ":Agent new<CR>");
+    keys(&mut editor, ":Agent new claude<CR>");
     send(
         &mut editor,
         AgentEvent::StartFailed {
@@ -2380,7 +2928,7 @@ fn answer_loads_from(
 
 /// Starts session 1 of the default agent and opens its pane.
 fn start_agent(editor: &mut Editor) {
-    keys(editor, ":Agent new<CR>");
+    keys(editor, ":Agent new claude<CR>");
     send(
         editor,
         AgentEvent::Started {
@@ -3032,4 +3580,657 @@ fn agent_add_on_a_file_the_agent_cannot_reach_sends_its_text_with_its_name() {
         ),
         other => panic!("expected a prompt, got {other:?}"),
     }
+}
+
+// -------------------------------------------------------------------------------------------
+// Several agents in one project (plan more-agents P6).
+// -------------------------------------------------------------------------------------------
+
+const S2: SessionId = SessionId(2);
+
+/// An editor on `/test/a.rs` with two sessions, of `claude` (1) and of `codex` (2), both
+/// allowed to write, whose turns are reviewed on demand; the pane shows session 2.
+fn two_sessions() -> Editor {
+    two_sessions_after(|_| {})
+}
+
+/// [`two_sessions`], with `setup` run on the editor before `/test/a.rs` is opened.
+fn two_sessions_after(setup: impl FnOnce(&mut Editor)) -> Editor {
+    let agent = |name: &str| AgentOverride {
+        name: name.into(),
+        allow_writes: Some(true),
+        review: Some(ReviewPolicy::OnDemand),
+        ..AgentOverride::default()
+    };
+    let mut editor = Editor::new(
+        EditorConfig {
+            agents: AgentsConfig::new(&[agent("claude"), agent("codex")], &GatewaysConfig::new()),
+            ..files_config()
+        },
+        Arc::new(ManualClock::default()),
+    );
+    keys(&mut editor, ":cd container://test/test<CR>");
+    setup(&mut editor);
+    let effects = editor.open(vec![located("/test/a.rs")]);
+    answer_loads(&mut editor, effects);
+    for (name, session) in [("claude", S), ("codex", S2)] {
+        let effects = keys(&mut editor, &format!(":Agent new {name}<CR>"));
+        assert!(
+            matches!(
+                agent_commands(&effects).as_slice(),
+                [AgentCommand::Start { session: s, .. }] if *s == session
+            ),
+            "{effects:?}"
+        );
+        send(
+            &mut editor,
+            AgentEvent::Started {
+                session,
+                info: Box::new(AgentInfo {
+                    session_id: format!("s-{session}"),
+                    ..AgentInfo::default()
+                }),
+            },
+        );
+    }
+    editor
+}
+
+fn request_of(
+    editor: &mut Editor,
+    session: SessionId,
+    id: i64,
+    request: crate::core::agent::protocol::AgentRequest,
+) -> Vec<Effect> {
+    send(
+        editor,
+        AgentEvent::Request {
+            session,
+            id: RequestId::Number(id),
+            request: Box::new(request),
+        },
+    )
+}
+
+/// Shows `session` and sends a prompt from it.
+fn prompt_in(editor: &mut Editor, session: SessionId) -> Vec<Effect> {
+    keys(editor, &format!(":Agent show {session}<CR>"));
+    send_prompt(editor, "go")
+}
+
+fn end_turn_of(editor: &mut Editor, session: SessionId, turn: u64) -> Vec<Effect> {
+    send(
+        editor,
+        AgentEvent::TurnEnded {
+            session,
+            turn,
+            result: Ok(StopReason::EndTurn),
+        },
+    )
+}
+
+/// The header of `session`, as its transcript's status line shows it.
+fn header_of(editor: &Editor, session: SessionId) -> String {
+    editor
+        .agents
+        .session(session)
+        .and_then(|s| editor.buffer(s.transcript_buffer))
+        .map(|b| b.display_name())
+        .unwrap_or_default()
+}
+
+fn transcript_of(editor: &Editor, session: SessionId) -> String {
+    editor
+        .agents
+        .session(session)
+        .and_then(|s| editor.buffer(s.transcript_buffer))
+        .map(|b| b.text().contents())
+        .unwrap_or_default()
+}
+
+#[test]
+fn two_tab_pages_show_two_sessions_and_act_on_their_own() {
+    let mut editor = two_sessions();
+    assert_eq!(editor.agent_target(), Some(S2));
+    keys(&mut editor, ":tabnew<CR>");
+    // A new tab page shows no session until asked; `:Agent toggle` opens the one shown last.
+    assert_eq!(editor.agent_target(), None);
+    keys(&mut editor, ":Agent show 1<CR>");
+    assert_eq!(editor.agent_target(), Some(S));
+    keys(&mut editor, "<C-w>h");
+    assert_eq!(editor.agent_target(), Some(S));
+    // The first tab page still shows session 2, and its commands act on it.
+    keys(&mut editor, ":tabprevious<CR>");
+    keys(&mut editor, "<C-w>h");
+    assert_eq!(editor.agent_target(), Some(S2));
+    let effects = keys(&mut editor, ":Agent stop<CR>");
+    assert_eq!(
+        agent_commands(&effects),
+        [AgentCommand::Stop { session: S2 }]
+    );
+    keys(&mut editor, ":tabnext<CR>");
+    let effects = keys(&mut editor, ":Agent stop<CR>");
+    assert_eq!(
+        agent_commands(&effects),
+        [AgentCommand::Stop { session: S }]
+    );
+}
+
+#[test]
+fn agent_toggle_in_a_new_tab_page_opens_the_session_shown_last() {
+    let mut editor = two_sessions();
+    keys(&mut editor, ":Agent show 1<CR>");
+    keys(&mut editor, ":tabnew<CR>");
+    assert_eq!(editor.window_ids().len(), 1);
+    keys(&mut editor, ":Agent toggle<CR>");
+    assert_eq!(editor.window_ids().len(), 3);
+    assert_eq!(editor.agent_target(), Some(S));
+}
+
+#[test]
+fn a_pane_window_moved_to_a_new_tab_page_keeps_its_session() {
+    let mut editor = two_sessions();
+    keys(&mut editor, ":Agent show 1<CR>");
+    let tabs = editor.tab_count();
+    keys(&mut editor, "<C-w>T");
+    assert_eq!(editor.tab_count(), tabs + 1);
+    assert_eq!(editor.tab.agent_shown, Some(S));
+    keys(&mut editor, ":Agent show 2<CR>");
+    keys(&mut editor, ":tabprevious<CR>");
+    keys(&mut editor, ":tabnext<CR>");
+    assert_eq!(editor.tab.agent_shown, Some(S2));
+    keys(&mut editor, ":tabprevious<CR>");
+    assert_eq!(editor.tab.agent_shown, Some(S));
+}
+
+#[test]
+fn agent_show_takes_an_agents_name() {
+    let mut editor = two_sessions();
+    keys(&mut editor, ":Agent show claude<CR>");
+    assert_eq!(editor.agent_target(), Some(S));
+    keys(&mut editor, ":Agent show kimi<CR>");
+    assert_eq!(message_text(&editor), "guru: no session of agent kimi");
+    assert_eq!(editor.agent_target(), Some(S));
+    // With two sessions of one agent, its latest.
+    keys(&mut editor, ":Agent new codex<CR>");
+    keys(&mut editor, ":Agent show claude<CR>");
+    keys(&mut editor, ":Agent show codex<CR>");
+    assert_eq!(editor.agent_target(), Some(SessionId(3)));
+}
+
+#[test]
+fn agent_show_reads_a_number_as_a_session_first() {
+    // Plan more-agents D25: agent names may be all digits.
+    let agent = |name: &str| AgentOverride {
+        name: name.into(),
+        ..AgentOverride::default()
+    };
+    let mut editor = Editor::new(
+        EditorConfig {
+            agents: AgentsConfig::new(&[agent("1"), agent("7")], &GatewaysConfig::new()),
+            ..files_config()
+        },
+        Arc::new(ManualClock::default()),
+    );
+    keys(&mut editor, ":cd container://test/test<CR>");
+    keys(&mut editor, ":Agent new claude<CR>");
+    keys(&mut editor, ":Agent new 1<CR>");
+    keys(&mut editor, ":Agent new 7<CR>");
+    keys(&mut editor, ":Agent show 1<CR>");
+    assert_eq!(editor.agent_target(), Some(S));
+    // No session 7: the agent named 7.
+    keys(&mut editor, ":Agent show 7<CR>");
+    assert_eq!(editor.agent_target(), Some(SessionId(3)));
+    keys(&mut editor, ":Agent show 9<CR>");
+    assert_eq!(message_text(&editor), "guru: no agent session 9");
+}
+
+#[test]
+fn agent_show_completes_session_numbers_and_agent_names() {
+    let mut editor = two_sessions();
+    keys(&mut editor, ":Agent show c<Tab>");
+    assert_eq!(editor.command_line(), "Agent show claude");
+    keys(&mut editor, "<Tab>");
+    assert_eq!(editor.command_line(), "Agent show codex");
+    keys(&mut editor, "<C-u>Agent show <Tab>");
+    assert_eq!(editor.command_line(), "Agent show 1");
+}
+
+#[test]
+fn the_header_names_other_sessions_that_wait_for_an_answer() {
+    let mut editor = two_sessions();
+    let _ = editor.handle(Event::Terminal(crate::core::event::TerminalEvent::Resize {
+        width: 200,
+        height: 50,
+    }));
+    keys(&mut editor, ":Agent show 2<CR>");
+    send_prompt(&mut editor, "go");
+    keys(&mut editor, ":tabnew<CR>");
+    keys(&mut editor, ":Agent show 1<CR>");
+    request_of(&mut editor, S2, 7, permission());
+    assert!(editor.prompt().is_some());
+    assert_eq!(
+        header_of(&editor, S),
+        "claude #1: ready · codex #2 waiting for you"
+    );
+    assert_eq!(header_of(&editor, S2), "codex #2: ● waiting for you");
+    keys(&mut editor, "r");
+    assert_eq!(header_of(&editor, S), "claude #1: ready");
+    assert_eq!(header_of(&editor, S2), "codex #2: ● working");
+}
+
+#[test]
+fn a_turn_that_ends_out_of_sight_says_so() {
+    let mut editor = two_sessions();
+    prompt_in(&mut editor, S2);
+    keys(&mut editor, ":tabnew<CR>");
+    end_turn_of(&mut editor, S2, 1);
+    assert_eq!(
+        message_text(&editor),
+        "codex #2 finished turn 1: :Agent show 2"
+    );
+    // In view, nothing is said.
+    keys(&mut editor, ":Agent show 2<CR>");
+    send_prompt(&mut editor, "again");
+    keys(&mut editor, ":echo 'x'<CR>");
+    end_turn_of(&mut editor, S2, 2);
+    assert_ne!(
+        message_text(&editor),
+        "codex #2 finished turn 2: :Agent show 2"
+    );
+}
+
+#[test]
+fn overlapping_turns_in_one_project_are_noted_in_both_transcripts() {
+    let mut editor = two_sessions();
+    prompt_in(&mut editor, S);
+    prompt_in(&mut editor, S2);
+    assert!(
+        transcript_of(&editor, S).contains("codex #2 is also working in this project"),
+        "{}",
+        transcript_of(&editor, S)
+    );
+    assert!(transcript_of(&editor, S2).contains("claude #1 is also working in this project"));
+}
+
+#[test]
+fn turns_in_different_projects_are_not_noted() {
+    let mut editor = two_sessions();
+    prompt_in(&mut editor, S);
+    keys(&mut editor, ":tabnew<CR>");
+    keys(&mut editor, ":tcd container://test/other<CR>");
+    keys(&mut editor, ":Agent new codex<CR>");
+    send(
+        &mut editor,
+        AgentEvent::Started {
+            session: SessionId(3),
+            info: Box::new(AgentInfo::default()),
+        },
+    );
+    prompt_in(&mut editor, SessionId(3));
+    assert!(!transcript_of(&editor, S).contains("also working"));
+    assert!(!transcript_of(&editor, SessionId(3)).contains("also working"));
+}
+
+/// Session 1's write of `a.rs`, whose save failed: its change is unsaved, and its own.
+fn with_a_failed_change_of_session_1() -> Editor {
+    let mut editor = two_sessions();
+    prompt_in(&mut editor, S);
+    prompt_in(&mut editor, S2);
+    let effects = request_of(
+        &mut editor,
+        S,
+        4,
+        write_request("/test/a.rs", Place::Inside, "ONE\n"),
+    );
+    let requests = writes(&effects);
+    failed(&mut editor, requests.first().expect("a write"));
+    dismiss_output(&mut editor);
+    assert_eq!(buffer_text(&editor, "/test/a.rs"), "ONE");
+    editor
+}
+
+/// Ends the "Press ENTER" prompt of the messages a failed save shows, if it is shown: agent
+/// questions wait for it.
+fn dismiss_output(editor: &mut Editor) {
+    if editor.output.is_some() {
+        keys(editor, "<CR>");
+    }
+}
+
+#[test]
+fn a_write_over_another_sessions_unsaved_change_asks_and_names_it() {
+    // Plan more-agents D17: before, any agent's unsaved change was every agent's.
+    let mut editor = with_a_failed_change_of_session_1();
+    let effects = request_of(
+        &mut editor,
+        S2,
+        5,
+        write_request("/test/a.rs", Place::Inside, "two\n"),
+    );
+    assert!(writes(&effects).is_empty());
+    assert_eq!(choices(&editor), ["Theirs", "Agent's"]);
+    let message = prompt_message(&editor);
+    assert!(
+        message.contains(
+            "Agent codex (session 2) wrote /test/a.rs, which has unsaved changes of claude #1's"
+        ),
+        "{message}"
+    );
+    let effects = keys(&mut editor, "t");
+    assert!(matches!(
+        replies(&effects).as_slice(),
+        [(RequestId::Number(5), Reply::Error(_))]
+    ));
+    assert_eq!(buffer_text(&editor, "/test/a.rs"), "ONE");
+    // The session's own change asks nothing.
+    let effects = request_of(
+        &mut editor,
+        S,
+        6,
+        write_request("/test/a.rs", Place::Inside, "ONE\nTWO\n"),
+    );
+    assert!(editor.prompt().is_none(), "{:?}", choices(&editor));
+    assert_eq!(writes(&effects).len(), 1);
+}
+
+#[test]
+fn a_sessions_change_edited_or_undone_by_the_user_is_the_users() {
+    // Plan more-agents D24: an edit, or an undo of the session's second write, which leaves
+    // its first unsaved.
+    for edit in ["x", "u"] {
+        let mut editor = with_a_failed_change_of_session_1();
+        let effects = request_of(
+            &mut editor,
+            S,
+            5,
+            write_request("/test/a.rs", Place::Inside, "ONE\nTWO\n"),
+        );
+        failed(&mut editor, writes(&effects).first().expect("a write"));
+        dismiss_output(&mut editor);
+        let window = editor
+            .window_ids()
+            .into_iter()
+            .find(|&w| {
+                editor
+                    .window_by_id(w)
+                    .and_then(|w| editor.buffer(w.buffer()))
+                    .is_some_and(|b| b.location() == Some(&located("/test/a.rs")))
+            })
+            .expect("the file's window");
+        editor.enter_window(window);
+        keys(&mut editor, edit);
+        let effects = request_of(
+            &mut editor,
+            S,
+            6,
+            write_request("/test/a.rs", Place::Inside, "agent\n"),
+        );
+        assert!(writes(&effects).is_empty(), "{edit}");
+        assert_eq!(choices(&editor), ["Yours", "Agent's"], "{edit}");
+        assert!(
+            prompt_message(&editor).contains("unsaved changes of yours"),
+            "{edit}"
+        );
+    }
+}
+
+#[test]
+fn a_write_waits_for_another_sessions_save_of_the_file() {
+    for save_succeeds in [true, false] {
+        let mut editor = two_sessions();
+        prompt_in(&mut editor, S);
+        prompt_in(&mut editor, S2);
+        let effects = request_of(
+            &mut editor,
+            S,
+            4,
+            write_request("/test/a.rs", Place::Inside, "ONE\n"),
+        );
+        let requests = writes(&effects);
+        let save = requests.first().expect("a write").clone();
+        // Session 2 writes while session 1's save runs: nothing happens yet.
+        let effects = request_of(
+            &mut editor,
+            S2,
+            5,
+            write_request("/test/a.rs", Place::Inside, "two\n"),
+        );
+        assert!(writes(&effects).is_empty());
+        assert!(editor.prompt().is_none());
+        assert_eq!(buffer_text(&editor, "/test/a.rs"), "ONE");
+        if save_succeeds {
+            let effects = written(&mut editor, &save);
+            // Then it goes on, as any write does.
+            assert!(editor.prompt().is_none(), "{:?}", choices(&editor));
+            assert_eq!(buffer_text(&editor, "/test/a.rs"), "two");
+            assert_eq!(writes(&effects).len(), 1);
+        } else {
+            failed(&mut editor, &save);
+            dismiss_output(&mut editor);
+            // Session 1's change is still unsaved: the write asks.
+            assert_eq!(choices(&editor), ["Theirs", "Agent's"]);
+            assert!(prompt_message(&editor).contains("claude #1's"));
+        }
+    }
+}
+
+#[test]
+fn a_write_over_a_mirror_holding_another_sessions_unsaved_text_asks_and_names_it() {
+    // Plan more-agents D17 and D24: the text session 1's failed save left in the file's buffer
+    // on this machine is session 1's, also once the container's buffer is read again.
+    let mut editor = two_sessions_after(|editor| {
+        connect_mounted(editor);
+        let effects = editor.open(vec![local_a()]);
+        answer_loads_from(editor, effects, &[(local_a(), "one\ntwo")]);
+        keys(editor, ":split<CR>");
+    });
+    prompt_in(&mut editor, S);
+    prompt_in(&mut editor, S2);
+    let effects = request_of(
+        &mut editor,
+        S,
+        4,
+        write_request("/test/a.rs", Place::Inside, "ONE\n"),
+    );
+    failed(&mut editor, writes(&effects).first().expect("a write"));
+    dismiss_output(&mut editor);
+    assert_eq!(local_text(&editor), "ONE");
+    // The user reads the container's buffer again: only the mirror holds session 1's text.
+    let window = editor
+        .window_ids()
+        .into_iter()
+        .find(|&w| {
+            editor
+                .window_by_id(w)
+                .and_then(|w| editor.buffer(w.buffer()))
+                .is_some_and(|b| b.location() == Some(&located("/test/a.rs")))
+        })
+        .expect("a window on the container's buffer");
+    assert!(editor.enter_window(window));
+    let effects = keys(&mut editor, ":e!<CR>");
+    answer_loads_from(&mut editor, effects, &[(located("/test/a.rs"), "one\ntwo")]);
+    assert_eq!(buffer_text(&editor, "/test/a.rs"), "one\ntwo");
+    assert_eq!(local_text(&editor), "ONE");
+    let effects = request_of(
+        &mut editor,
+        S2,
+        5,
+        write_request("/test/a.rs", Place::Inside, "two\n"),
+    );
+    assert!(writes(&effects).is_empty());
+    assert_eq!(choices(&editor), ["Theirs", "Agent's"]);
+    let message = prompt_message(&editor);
+    assert!(
+        message.contains(
+            "wrote /test/a.rs, which is open on this machine as /home/me/app/a.rs, with unsaved \
+             changes of claude #1's"
+        ),
+        "{message}"
+    );
+    keys(&mut editor, "t");
+    assert_eq!(local_text(&editor), "ONE");
+    // Session 1 writing again asks nothing: the text there is its own.
+    let effects = request_of(
+        &mut editor,
+        S,
+        6,
+        write_request("/test/a.rs", Place::Inside, "ONE\nMORE\n"),
+    );
+    assert!(editor.prompt().is_none(), "{:?}", choices(&editor));
+    assert_eq!(writes(&effects).len(), 1);
+}
+
+#[test]
+fn review_tab_page_names_show_control_characters_visibly() {
+    let mut editor = two_sessions();
+    prompt_in(&mut editor, S);
+    let effects = request_of(
+        &mut editor,
+        S,
+        4,
+        write_request("/test/b\x1b[2Jc.rs", Place::Inside, "new\n"),
+    );
+    let effects = answer_loads(&mut editor, effects);
+    written(&mut editor, writes(&effects).first().expect("a write"));
+    end_turn_of(&mut editor, S, 1);
+    keys(&mut editor, ":Agent show 1<CR>");
+    keys(&mut editor, ":Agent review<CR>");
+    let names: Vec<String> = editor
+        .buffers()
+        .filter(|b| b.kind() == BufferKind::DiffBase)
+        .map(|b| b.display_name())
+        .collect();
+    assert_eq!(names, ["[before claude #1 turn 1] b^[[2Jc.rs"]);
+}
+
+#[test]
+fn rejecting_a_turn_after_another_session_wrote_the_file_asks_and_names_it() {
+    for restore in [false, true] {
+        let mut editor = two_sessions();
+        prompt_in(&mut editor, S);
+        prompt_in(&mut editor, S2);
+        let effects = request_of(
+            &mut editor,
+            S,
+            4,
+            write_request("/test/a.rs", Place::Inside, "ONE\n"),
+        );
+        written(&mut editor, writes(&effects).first().expect("a write"));
+        let effects = request_of(
+            &mut editor,
+            S2,
+            5,
+            write_request("/test/a.rs", Place::Inside, "ONE\nTWO\n"),
+        );
+        written(&mut editor, writes(&effects).first().expect("a write"));
+        assert!(
+            transcript_of(&editor, S)
+                .contains("codex #2 wrote /test/a.rs, which your turn 1 changed")
+        );
+        assert!(
+            transcript_of(&editor, S2).contains("/test/a.rs was changed by turn 1 of claude #1")
+        );
+        end_turn_of(&mut editor, S, 1);
+        end_turn_of(&mut editor, S2, 1);
+        keys(&mut editor, ":Agent show 1<CR>");
+        keys(&mut editor, ":Agent reject<CR>");
+        assert_eq!(choices(&editor), ["Keep it", "Restore"]);
+        let message = prompt_message(&editor);
+        assert!(
+            message.contains(
+                "/test/a.rs changed after the agent wrote it in turn 1; codex #2 wrote it since."
+            ),
+            "{message}"
+        );
+        if restore {
+            let effects = keys(&mut editor, "r");
+            assert_eq!(buffer_text(&editor, "/test/a.rs"), "one\ntwo");
+            assert_eq!(writes(&effects).len(), 1);
+        } else {
+            keys(&mut editor, "k");
+            assert_eq!(buffer_text(&editor, "/test/a.rs"), "ONE\nTWO");
+        }
+    }
+}
+
+#[test]
+fn review_tab_pages_are_named_after_the_session_and_reused() {
+    let mut editor = two_sessions();
+    prompt_in(&mut editor, S);
+    prompt_in(&mut editor, S2);
+    for (session, id, content) in [(S, 4, "ONE\n"), (S2, 5, "ONE\nTWO\n")] {
+        let effects = request_of(
+            &mut editor,
+            session,
+            id,
+            write_request("/test/a.rs", Place::Inside, content),
+        );
+        written(&mut editor, writes(&effects).first().expect("a write"));
+    }
+    end_turn_of(&mut editor, S, 1);
+    end_turn_of(&mut editor, S2, 1);
+    let tabs = editor.tab_count();
+    keys(&mut editor, ":Agent show 1<CR>");
+    keys(&mut editor, ":Agent review<CR>");
+    keys(&mut editor, ":Agent show 2<CR>");
+    keys(&mut editor, ":Agent review<CR>");
+    assert_eq!(editor.tab_count(), tabs + 2);
+    let names: Vec<String> = editor
+        .buffers()
+        .filter(|b| b.kind() == BufferKind::DiffBase)
+        .map(|b| b.display_name())
+        .collect();
+    assert!(
+        names.contains(&"[before claude #1 turn 1] a.rs".to_string()),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&"[before codex #2 turn 1] a.rs".to_string()),
+        "{names:?}"
+    );
+    // A second review goes to the open tab page.
+    keys(&mut editor, ":tabfirst<CR>");
+    keys(&mut editor, ":Agent show 1<CR>");
+    keys(&mut editor, ":Agent review<CR>");
+    assert_eq!(editor.tab_count(), tabs + 2);
+    assert!(
+        editor
+            .window_ids()
+            .into_iter()
+            .filter_map(|w| editor.window_by_id(w))
+            .filter_map(|w| editor.buffer(w.buffer()))
+            .any(|b| b.display_name() == "[before claude #1 turn 1] a.rs")
+    );
+    assert_eq!(
+        editor
+            .buffers()
+            .filter(|b| b.kind() == BufferKind::DiffBase)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn agent_sessions_lists_turns_to_review() {
+    let mut editor = two_sessions();
+    prompt_in(&mut editor, S);
+    let effects = request_of(
+        &mut editor,
+        S,
+        4,
+        write_request("/test/a.rs", Place::Inside, "ONE\n"),
+    );
+    written(&mut editor, writes(&effects).first().expect("a write"));
+    end_turn_of(&mut editor, S, 1);
+    let effects = keys(&mut editor, ":Agent sessions<CR>");
+    let items = picker_items(&effects);
+    let texts: Vec<&str> = items.iter().map(|i| i.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            "1: claude (ready, 1 turn to review) in container://test/test",
+            "2: codex (ready) in container://test/test"
+        ]
+    );
 }
