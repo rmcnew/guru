@@ -3605,6 +3605,88 @@ mod tests {
         assert_eq!(frame.buffer.cell((0, 6)).map(|c| c.fg), Some(Color::Reset));
     }
 
+    /// guru started in `/home/me/app` with no arguments, and found `configs` there (each a
+    /// path below it and a name) once the state file was read.
+    fn devcontainer_offered(configs: &[(&str, Option<&str>)]) -> Editor {
+        use crate::core::devcontainer::{DevcontainerConfig, DevcontainerProject};
+        let root = EnvPath::new("/home/me/app").expect("absolute path");
+        let config = EditorConfig {
+            width: 64,
+            height: 8,
+            cwd: Some(root.clone()),
+            home: Some(EnvPath::new("/home/me").expect("absolute path")),
+            ..EditorConfig::default()
+        };
+        let mut editor = Editor::new(config, Arc::new(ManualClock::default()));
+        let _ = editor.start(crate::core::editor::Startup::default());
+        let _ = editor.handle(Event::Service(ServiceMessage::StateLoaded {
+            state: Box::default(),
+            notice: None,
+        }));
+        let _ = editor.handle(Event::Service(ServiceMessage::ProjectConfigFound(None)));
+        let configs = configs
+            .iter()
+            .map(|(file, name)| {
+                DevcontainerConfig::new(
+                    root.join(file.as_bytes()).expect("a path"),
+                    name.map(str::to_owned),
+                )
+            })
+            .collect();
+        let project = DevcontainerProject::new(root.clone(), root, configs).expect("a project");
+        let _ = editor.handle(Event::Service(ServiceMessage::DevcontainerFound {
+            dir: EnvPath::new("/home/me/app").expect("absolute path"),
+            result: Ok(Some(Box::new(project))),
+        }));
+        assert!(editor.prompt().is_some(), "the question is asked");
+        editor
+    }
+
+    #[test]
+    fn devcontainer_offer_with_one_configuration() {
+        // Plan feature-devcontainer-detection §4.2.
+        let editor = devcontainer_offered(&[(".devcontainer/devcontainer.json", Some("App"))]);
+        insta::assert_snapshot!(screen(&editor));
+    }
+
+    #[test]
+    fn devcontainer_offer_with_several_configurations() {
+        let editor = devcontainer_offered(&[
+            (".devcontainer/devcontainer.json", None),
+            (".devcontainer.json", Some("Root")),
+            (".devcontainer/rust/devcontainer.json", None),
+        ]);
+        insta::assert_snapshot!(screen(&editor));
+    }
+
+    #[test]
+    fn devcontainer_offer_with_the_trust_note() {
+        // "Start devcontainer" in an undecided folder asks the trust question; "Not now"
+        // returns to the offer with the note.
+        let mut editor = devcontainer_offered(&[(".devcontainer.json", Some("App"))]);
+        keys(&mut editor, "s");
+        assert!(
+            editor
+                .prompt()
+                .is_some_and(|p| p.message.starts_with("Trust the project")),
+            "the trust question"
+        );
+        keys(&mut editor, "n");
+        insta::assert_snapshot!(screen(&editor));
+    }
+
+    #[test]
+    fn devcontainer_offer_with_control_characters() {
+        // A line break or an escape sequence in a name cannot add a line to the question.
+        let editor = devcontainer_offered(&[(
+            ".devcontainer/devcontainer.json",
+            Some("App\n[S]tart\u{1b}[2J"),
+        )]);
+        let screen = screen(&editor);
+        assert!(!screen.contains('\u{1b}'));
+        insta::assert_snapshot!(screen);
+    }
+
     #[test]
     fn listing_output_covers_the_bottom_of_the_screen() {
         let mut editor = editor("1\n2\n3\n4\n5\n6\n7\n8", "/p.txt", 30, 6, &[]);

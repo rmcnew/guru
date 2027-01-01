@@ -1,0 +1,13 @@
+---
+source: src/ui/render.rs
+expression: screen
+---
+                                                                
+~                                                               
+~                                                               
+~                                                               
+~                                                               
+/home/me/app has a devcontainer configuration: .devcontainer/dev
+container.json ("App^J[S]tart^[[2J")                            
+[D]o nothing, (S)tart devcontainer:                             
+cursor: 36,7

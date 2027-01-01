@@ -75,8 +75,9 @@ features (see [git-trust](#)), and no project configuration.
 
 Asks again about the current project, or `dir`. The current project is the one the current
 buffer's file is in (the working directory's, for a buffer without a file): the project of the
-project configuration, if the file is in it, else that of the buffer's language servers, else
-its Git repository, else the working directory. A remote project is named with its host or
+project configuration, if the file is in it, else the devcontainer project guru found (see
+[devcontainer-detect](#)), if the file is in it, else that of the buffer's language servers,
+else its Git repository, else the working directory. A remote project is named with its host or
 container, as in `ssh://build/srv/app`. The project configuration, if it is that project's, is
 shown first: in full, or, if it changed since it
 was approved, as its changes from the approved copy, each with up to three unchanged lines

@@ -1,0 +1,13 @@
+---
+source: src/ui/render.rs
+expression: screen(&editor)
+---
+                                                                
+~                                                               
+~                                                               
+~                                                               
+~                                                               
+/home/me/app has 3 devcontainer configurations: .devcontainer/de
+vcontainer.json, Root, rust                                     
+[D]o nothing, (S)tart devcontainer:                             
+cursor: 36,7

@@ -298,6 +298,7 @@ pub async fn run(args: Args) -> Result<ExitCode, crate::Error> {
         && env
             .var_os("GURU_TEST_HOOKS")
             .is_some_and(|value| value == "1");
+    let in_container = inside_container(&env, tokio::fs::try_exists).await;
 
     let mut terminal = match ui::terminal::enter() {
         Ok(terminal) => terminal,
@@ -352,6 +353,8 @@ pub async fn run(args: Args) -> Result<ExitCode, crate::Error> {
                 .then(|| EnvPath::from_local(&dirs.state).ok())
                 .flatten(),
         },
+        devcontainer_detect: config.remote.detect,
+        in_container,
     };
     let skip = skip_list(config.skip.as_deref(), &env).await;
     let service_config = files::ServiceConfig {
@@ -369,6 +372,8 @@ pub async fn run(args: Args) -> Result<ExitCode, crate::Error> {
         trust_dir: (!args.clean)
             .then(|| EnvPath::from_local(&dirs.state.join("trust")).ok())
             .flatten(),
+        home: editor_config.home.clone(),
+        uid: Some(rustix::process::geteuid().as_raw()),
     };
     let persist_config = PersistConfig {
         recovery_dir: private_path(&dirs.recovery_dir()).await,
@@ -588,6 +593,35 @@ fn clipboard_access(env: &impl EnvLookup) -> ClipboardAccess {
     } else {
         ClipboardAccess::ReadWrite
     }
+}
+
+/// The files container engines put in their containers: Podman's and Docker's.
+const CONTAINER_MARKERS: [&str; 2] = ["/run/.containerenv", "/.dockerenv"];
+
+/// The variables that containers, devcontainers, and Codespaces set.
+const CONTAINER_VARIABLES: [&str; 3] = ["container", "REMOTE_CONTAINERS", "CODESPACES"];
+
+/// Whether guru runs inside a container (plan `feature-devcontainer-detection` §5.2.4), where
+/// `[container] detect = "auto"` offers no devcontainer: a variable that container tools set is
+/// set, or a container engine's marker file exists. `exists` tells whether a file exists; an
+/// error, such as permission denied, counts as "does not exist".
+async fn inside_container<F, Fut>(env: &impl EnvLookup, exists: F) -> bool
+where
+    F: Fn(&'static Path) -> Fut,
+    Fut: std::future::Future<Output = io::Result<bool>>,
+{
+    if CONTAINER_VARIABLES
+        .iter()
+        .any(|name| env.var_os(name).is_some_and(|value| !value.is_empty()))
+    {
+        return true;
+    }
+    for marker in CONTAINER_MARKERS {
+        if exists(Path::new(marker)).await.unwrap_or(false) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The terminal's color depth (design §8.4): true color when `COLORTERM` says so, else 256
@@ -1092,6 +1126,30 @@ mod tests {
             Ok(ServiceMessage::StateLoaded { state, notice }) => Some((*state, notice)),
             _ => None,
         }
+    }
+
+    #[tokio::test]
+    async fn the_inside_container_check_reads_variables_and_marker_files() {
+        // Plan feature-devcontainer-detection §5.2.4.
+        use std::ffi::OsString;
+        let none = |_: &str| -> Option<OsString> { None };
+        let absent = |_: &'static Path| async { Ok(false) };
+        assert!(!inside_container(&none, absent).await);
+        for name in CONTAINER_VARIABLES {
+            let set = move |var: &str| (var == name).then(|| OsString::from("1"));
+            assert!(inside_container(&set, absent).await, "{name}");
+        }
+        // An empty value is not set.
+        let empty = |var: &str| (var == "container").then(OsString::new);
+        assert!(!inside_container(&empty, absent).await);
+        for marker in CONTAINER_MARKERS {
+            let present = move |path: &'static Path| async move { Ok(path == Path::new(marker)) };
+            assert!(inside_container(&none, present).await, "{marker}");
+        }
+        // An error counts as "does not exist".
+        let denied =
+            |_: &'static Path| async { Err(io::Error::from(io::ErrorKind::PermissionDenied)) };
+        assert!(!inside_container(&none, denied).await);
     }
 
     #[tokio::test]

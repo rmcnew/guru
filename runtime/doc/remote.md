@@ -166,6 +166,114 @@ here, outside any container, and its `runArgs` and `mounts` can start the contai
 privileged or give it any of your files. In a folder not decided about, guru asks the trust
 question first, and `:Container up` goes on if the answer is "Trust". In a folder marked
 "Don't trust", or "Not now" in this session, it does not run; `:Trust` asks again.
+guru can also find the configuration and offer to start it ([devcontainer-detect](#)).
+
+#### `:Cont[ainer] detect` {#:Container-detect}
+
+Looks for a devcontainer configuration at or above the working directory, as guru does at
+startup, and asks whether to start it ([devcontainer-detect](#)). It asks whatever
+`[container] detect` says, also with files named on the command line, inside a container, and
+in a folder marked "Don't trust", because you asked; starting still needs a trusted folder.
+
+| When | Message |
+|------|---------|
+| No configuration is found | `guru: no devcontainer configuration in {dir} or above` |
+| The search failed | `guru: could not look for a devcontainer configuration: {reason}` |
+| The working directory is remote | `guru: :Container detect looks in local folders` |
+| The question, or a start from it, is already under way | `guru: the devcontainer question is already open` |
+| `:Container up` runs, or waits for its trust question | `guru: :Container up is already running`, `guru: :Container up is waiting for the trust question` |
+
+### Devcontainer detection {#devcontainer-detect}
+
+When guru starts in a project that has a devcontainer configuration, it offers to start the
+devcontainer and connect to it:
+
+```text
+/home/me/src/app has a devcontainer configuration: .devcontainer/devcontainer.json ("App")
+[D]o nothing, (S)tart devcontainer:
+```
+
+| Key | Choice |
+|-----|--------|
+| `d`, `<Esc>`, `<CR>`, `CTRL-C` | Do nothing: the question closes, and guru does not offer again in this session. `:Container detect` still asks. |
+| `s` | Start devcontainer |
+
+**When guru offers.** Once per session, after the state file has been read, when all of these
+hold:
+
+- `[container] detect` is `"auto"` (the default) and guru was started with neither file names
+  nor `+{command}` arguments, or it is `"always"`. Programs that start an editor name a file
+  (`git commit`, `crontab -e`), and a question would interrupt them.
+- guru does not run inside a container, or `detect` is `"always"`. guru is inside one when
+  `/run/.containerenv` or `/.dockerenv` exists, or `container`, `REMOTE_CONTAINERS`, or
+  `CODESPACES` is set.
+- Neither the project's folder nor the working directory is marked "Don't trust".
+- `+Container up` is not starting a devcontainer already.
+- A configuration is found (see below).
+
+The question waits until nothing else is going on: Normal mode, with no command under way
+(such as a `:g` or `:normal` that waits); no other question, asked or waiting (recovery,
+trust, and agent questions come first); no window drawn over the text (the picker, a popup,
+the output); and no keys pending or waiting to run, so that it never takes a key meant for
+something else. If you have typed or pasted anything since guru started, other than answers
+to questions, guru does not ask; it says
+`guru: {dir} has a devcontainer configuration; :Container detect offers to start it` instead,
+once nothing else is going on, because `s` is also a Normal-mode command. Keys typed while
+guru reads a file count, even if `CTRL-C` drops them. guru looks again only at startup and
+with `:Container detect`, not after `:cd`.
+
+**Where guru looks.** Starting at the working directory and going up, the first folder that
+holds one of these is the project:
+
+1. `.devcontainer/devcontainer.json`
+2. `.devcontainer.json`
+3. `.devcontainer/{folder}/devcontainer.json`, one level deep, by folder name: guru looks in
+   the first 256 folders and keeps at most 32 configurations
+
+Every configuration of that folder is offered. guru reads only `name` from each, and reads at
+most 1 MiB; a file it cannot read as JSON with comments is still offered, without a name, and
+the CLI reports its errors. A configuration whose real path (through symbolic links) is outside
+the project is skipped unread, and so is anything that is not a regular file. A loop of
+symbolic links is an error, which `:Container detect` shows.
+
+A configuration can run commands on this machine once its folder is trusted, so guru looks
+only in your own folders: it goes up only through folders you own that not everyone may write,
+and stops at the first other one, at your home directory, and at `/`. Your home directory and
+`/` are never a project, nor is `/tmp` or another folder anyone may write, nor a folder of
+another user or anything above it. `:Container up` in such a folder still starts its
+devcontainer, once you trust the folder.
+
+**Start devcontainer.**
+
+1. With several configurations, the picker lists them ("Devcontainer configurations").
+   `<Esc>` returns to the question; `<C-q>` is refused (`guru: these results are not places
+   in files`).
+2. Starting needs a trusted folder ([project-trust](#)), because the Dev Containers CLI runs
+   the configuration's `initializeCommand` on this machine every time it starts the container,
+   even one that exists, and the configuration can start the container privileged or give it
+   any of your files. In a folder not decided about, guru asks the trust question first; if the
+   answer is not "Trust", or the folder is marked "Don't trust" or "Not now", the question
+   returns with the note `Starting the devcontainer needs a trusted folder (:Trust {folder}
+   asks again).` It names the folder whose decision holds the start back: the project's, one
+   above it, or the folder you started guru in, by its real name or by the name you gave it,
+   which may go through a symbolic link. `:Trust` without a folder asks about the project's folder, also
+   from a folder below it.
+3. guru runs `devcontainer up --workspace-folder {project} --docker-path {engine} --config
+   {file}`, as `:Container up` does. The CLI looks for the container it made for this folder
+   and configuration, by the labels it puts on its containers, running or stopped (VS Code
+   uses the same labels), starts it if it is stopped, and makes one only when there is none.
+   So starting again connects to the same container, and two configurations of one folder
+   give two containers. Anyone who can run containers as you can make a container with those
+   labels; they could also act as you directly.
+4. guru opens the container's workspace folder, at the folder you started guru in below the
+   project, or at the workspace folder if that folder is not in the container. It opens in
+   the startup tab page if that still shows only an empty window, with no directory of its
+   own (`:tcd`, `:lcd`), else in a new tab page.
+5. If the CLI fails, its log opens in a window with `guru: :Container up failed: {reason}`
+   and `:Container detect offers again`.
+
+To connect to a running container the CLI did not make, such as one of a folder you do not
+trust, use `:Container attach {name}`: it runs nothing of the project on this machine.
 
 ## Changes made by others {#remote-changes}
 
@@ -199,6 +307,8 @@ poll_interval_seconds = 15     # how often shown remote files are checked
 [container]
 engine = "docker"              # default: "podman"
 devcontainer = "devcontainer"  # the Dev Containers CLI
+detect = "auto"                # "auto": offer at startup without file or +command arguments,
+                               # outside a container; "always": at every startup; or "never"
 ```
 
 | Key | Contents |
@@ -207,5 +317,6 @@ devcontainer = "devcontainer"  # the Dev Containers CLI
 | `[remote] poll_interval_seconds` {#config-remote.poll_interval_seconds} | How often remote files that are shown are checked for changes made by others (default 15) |
 | `[container] engine` {#config-container.engine} | The container engine's program, Podman's or Docker's (default `podman`) |
 | `[container] devcontainer` {#config-container.devcontainer} | The Dev Containers CLI's program, for `:Container up` (default `devcontainer`) |
+| `[container] detect` {#config-container.detect} | When guru offers to start the working directory's devcontainer ([devcontainer-detect](#)): `"auto"`, at startup without file or `+{command}` arguments and outside a container; `"always"`, at every startup, also inside a container; or `"never"`, only with `:Container detect` (default `"auto"`) |
 
 A project's configuration cannot set `[remote]` or `[container]`.

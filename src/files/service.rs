@@ -92,6 +92,12 @@ pub enum FileRequest {
         /// Where to start.
         dir: EnvPath,
     },
+    /// Look for a devcontainer configuration at or above a local directory, in the user's own
+    /// directories (`:Container detect`).
+    FindDevcontainer {
+        /// Where to start.
+        dir: EnvPath,
+    },
     /// Read the approved copy of a project configuration (`:Trust`'s differences).
     ReadApprovedConfig {
         /// The hash the copy is named by.
@@ -145,6 +151,11 @@ pub struct ServiceConfig {
     /// Where approved copies of project configurations are kept (the state directory's
     /// `trust/`), if anywhere.
     pub trust_dir: Option<EnvPath>,
+    /// The user's home directory, where devcontainer discovery stops.
+    pub home: Option<EnvPath>,
+    /// The user's effective ID: devcontainer discovery examines only the user's directories,
+    /// and finds nothing without it.
+    pub uid: Option<u32>,
 }
 
 impl Default for ServiceConfig {
@@ -157,6 +168,8 @@ impl Default for ServiceConfig {
             },
             skip: SkipList::default(),
             trust_dir: None,
+            home: None,
+            uid: None,
         }
     }
 }
@@ -393,6 +406,19 @@ async fn serve(
                 None => None,
             };
             Some(ServiceMessage::ProjectConfigFound(found.map(Box::new)))
+        }
+        FileRequest::FindDevcontainer { dir } => {
+            let result = match (envs.resolve(EnvId::Local), config.uid) {
+                (Some(env), Some(uid)) => {
+                    super::devcontainer::find_devcontainer(&env, &dir, config.home.as_ref(), uid)
+                        .await
+                        .map(|found| found.map(Box::new))
+                        .map_err(|e| e.to_string())
+                }
+                (None, _) => Err("the local environment is not available".to_owned()),
+                (Some(_), None) => Ok(None),
+            };
+            Some(ServiceMessage::DevcontainerFound { dir, result })
         }
         FileRequest::ReadApprovedConfig { hash } => {
             let result = match (envs.resolve(EnvId::Local), &config.trust_dir) {

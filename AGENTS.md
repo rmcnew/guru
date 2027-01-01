@@ -119,7 +119,9 @@ client over guru's own JSON-RPC transport, with project trust and project config
 Vim's diff mode, and Git integration through the `git` program (the status, change signs,
 hunks, blame, and conflicts) in trusted projects; and remote environments: SSH hosts through
 the system `ssh` (with an askpass helper for interactive authentication) and containers through
-the Podman or Docker CLI, with `ssh://` and `container://` names, `:Remote`, and `:Container`;
+the Podman or Docker CLI, with `ssh://` and `container://` names, `:Remote`, and `:Container`,
+and an offer to start a local project's devcontainer
+([`plans/feature-devcontainer-detection_2026-12-26.md`](plans/feature-devcontainer-detection_2026-12-26.md));
 and an AI agent pane, an Agent Client Protocol client whose agents run in the project's
 environment, which must be a container or an SSH host and never the local machine
 ([`plans/agent-protection_2026-12-31.md`](plans/agent-protection_2026-12-31.md)), with
@@ -189,7 +191,9 @@ The layout follows `rust-instructions.md` and design §24.1:
   are in `app/` (`app/registry.rs`, `app/remote.rs`, `app/askpass.rs`), and the pure side
   (connection states and messages) is `core/remote.rs`. The pure side of devcontainer
   detection (a configuration's name, read from JSON with comments, and where a started
-  devcontainer opens) is `core/devcontainer.rs`. The pure side of LSP
+  devcontainer opens) is `core/devcontainer.rs`; discovery, which walks up from the working
+  directory in the file service, is `files/devcontainer.rs`, and the offer to start one is
+  `core/editor/devcontainer.rs`. The pure side of LSP
   (positions, document synchronization, diagnostics, server configuration, and the messages
   between core and service) is `core/lsp/`, and project trust is `core/trust.rs`; likewise the
   pure side of Git (the parsers of `git`'s output and the messages) is `core/git/`, and the
@@ -918,11 +922,16 @@ AI providers. Treat every boundary as hostile.
   processes killed when dropped. Its container tests run Alpine and a shell-less image
   (`registry.k8s.io/pause`) with Podman, check that links in a bind mount never reach host
   files, that mounts are verified (a single-file mount, a container user other than guru's),
-  and run `:Container up` with the Dev Containers CLI. The host check runs against both: this
-  machine reached over SSH is refused, and Podman devcontainers are refused or asked about by
-  what they mount and how they are started, with `--network none --ipc private`, because the
-  devcontainer's `containers.conf` shares the host's network and IPC namespaces with every
-  container. All are ignored by default (plan A8).
+  and run `:Container up` with the Dev Containers CLI. The devcontainer offer's tests run the
+  editor core with the real file, picker, and remote services (the `Offered` harness), because
+  the `remote` CI job runs only this file; they pin how the CLI reuses a project's container,
+  by its folder and configuration labels, also once stopped. The host check runs against
+  both: this machine reached over SSH is refused, and Podman devcontainers are refused or
+  asked about by what they mount and how they are started, with `--network none --ipc
+  private`, because the devcontainer's `containers.conf` shares the host's network and IPC
+  namespaces with every container. All but one are ignored by default (plan A8);
+  `the_devcontainer_fixture_is_offered_whatever_the_umask` starts no container and runs in the
+  default suite.
   In the default suite, `env::container`'s unit tests use a fake engine, a shell script whose
   `exec` runs commands on this machine, whose `inspect` prints a JSON file (with an `Id` of 64
   hex digits) and fails for an id listed in its `gone` file, and whose `volume inspect` prints
@@ -933,6 +942,17 @@ AI providers. Treat every boundary as hostile.
   remote environment is just an `EnvId`; `MemoryEnv::with_id` stands for one in service
   tests, `MemoryEnv::set_timeless` reports no modification times, as a container's files
   outside its mounts do, and `MemoryEnv::set_idle` makes it idle for the idle disconnect.
+  `MemoryEnv` follows symbolic links in every component of a path, as the kernel does, and
+  reports a loop of them as `SymlinkLoop`, as the local environment reports `ELOOP`;
+  `MemoryEnv::set_owner` gives a path and everything under it an owner (without it, a
+  `MemoryEnv` reports none, as SSH hosts and containers do), and `MemoryEnv::set_mode` also
+  sets a directory's mode, for devcontainer discovery's ownership rule.
+- **The umask.** Devcontainer discovery never examines a folder everyone may write, so tests
+  that make project folders on this machine set their mode (755) instead of taking the umask's.
+  A test in each of `files/devcontainer.rs`, [`tests/pty.rs`](tests/pty.rs), and
+  [`tests/remote.rs`](tests/remote.rs) runs its file's devcontainer tests again in a child
+  process started with `umask 000`, marked by `GURU_TEST_UMASK_CHILD`, which first checks that
+  a new folder there is one everyone may write.
 - **File scenarios.** [`tests/file_changes.rs`](tests/file_changes.rs) runs the editor core
   with the real file service over `MemoryEnv`: writes, reloads, and changes made by others. It
   also runs the picker service, with scripted `rg` processes for the files and grep sources.
@@ -944,8 +964,13 @@ AI providers. Treat every boundary as hostile.
   because test files under the system's temporary directory are on the persistence skip list. A
   test can give guru a `PATH` of its own (`Guru::start_with_path`), so that the fallback for a
   program that is not installed (`grep` for `rg`) runs on every machine, not only on those
-  without the program. The agent pane's tests run a fake ACP agent written in POSIX `sh`, set as
-  `[agents.fake]` in the test's configuration, which reads guru's messages one line at a time
+  without the program. `Guru::start_in` starts guru in a folder of its temporary home, because
+  the home itself is never a devcontainer project's root; every start removes `container`,
+  `REMOTE_CONTAINERS`, and `CODESPACES` from guru's environment, and the devcontainer tests set
+  `[container] detect = "always"`, so that they behave alike in CI and in this repository's
+  devcontainer, which has `/run/.containerenv`. The agent pane's tests run a fake ACP agent
+  written in POSIX `sh`, set as `[agents.fake]` in the test's configuration, which reads guru's
+  messages one line at a time
   and finds their ids with `sed` (JSON keys keep the order they were written in, so `"jsonrpc"`
   comes first). It runs in a fake container: `[container] engine` names a script whose
   `inspect` prints a running devcontainer and whose `exec` runs the command on this machine, so

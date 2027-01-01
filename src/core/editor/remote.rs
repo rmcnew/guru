@@ -19,6 +19,7 @@ use crate::core::remote::{
     AskpassKind, AskpassPrompt, ContainerSummary, ContainerUp, EnvInfo, EnvState, RemoteCommand,
     RemoteEvent, Secret,
 };
+use crate::core::text::make_visible;
 use crate::core::trust::covers;
 
 /// The timer that checks visible remote files for changes (design §10.3).
@@ -54,12 +55,48 @@ enum Pending {
     Line(String),
     /// A tab page to open at a remote name (`:Container attach` after the listing,
     /// `:Container up`), asked for outside any command line.
-    Tab(String),
+    Tab(String, TabUse),
     /// The ex commands that came after one that waits for the environment, in a list of
     /// commands such as the `+{command}` arguments.
     Commands(Vec<String>),
     /// Startup, which waits for every environment its files need (see `startup`).
     Startup,
+}
+
+/// Where [`Editor::open_env_tab`] opens its location.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TabUse {
+    /// In a new tab page.
+    New,
+    /// In the current tab page if it shows only the empty buffer of startup, else in a new one
+    /// (a started devcontainer, plan `feature-devcontainer-detection` D5).
+    ReuseEmpty,
+}
+
+/// What started a run of the Dev Containers CLI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum UpOrigin {
+    /// `:Container up`.
+    Command,
+    /// The devcontainer offer, which opens the directory guru was started in.
+    Offer {
+        /// The project's root, the workspace folder the CLI is given.
+        root: EnvPath,
+        /// The directory guru was started in, inside the root.
+        start: EnvPath,
+    },
+}
+
+/// A run of the Dev Containers CLI: in a folder, with a configuration, for a command or the
+/// offer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UpRequest {
+    /// The local workspace folder.
+    pub(super) workspace: EnvPath,
+    /// Its `devcontainer.json`, if not the one the CLI finds.
+    pub(super) config: Option<EnvPath>,
+    /// What asked for it.
+    pub(super) origin: UpOrigin,
 }
 
 /// The remote environments the editor knows of.
@@ -74,20 +111,21 @@ pub(super) struct RemoteState {
     /// The environment a file name just needed, set while a command runs.
     awaiting: Option<EnvId>,
     /// The authentication prompt shown, and those waiting for the command line.
-    askpass: Option<AskpassPrompt>,
-    queued: VecDeque<AskpassPrompt>,
+    pub(super) askpass: Option<AskpassPrompt>,
+    pub(super) queued: VecDeque<AskpassPrompt>,
     /// Keys typed at the prompt while it waits for the clipboard (`<C-r>+`): they go to the
     /// prompt once the text has arrived.
     askpass_held: VecDeque<KeyInput>,
     /// `:Container attach` without a name waits for the list of containers.
     listing_containers: bool,
     /// `:Container up` runs; its log goes to this text.
-    container_log: Option<String>,
+    pub(super) container_log: Option<String>,
+    /// What started the run of `:Container up`, while it runs.
+    container_origin: Option<UpOrigin>,
     /// Startup waits for environments to connect.
-    startup: Option<super::Startup>,
-    /// `:Container up` waits for the trust question about its folder: the folder and the
-    /// `devcontainer.json` named (review M7 M-2).
-    container_up_waiting: Option<(EnvPath, Option<EnvPath>)>,
+    pub(super) startup: Option<super::Startup>,
+    /// `:Container up` waits for the trust question about its folder (review M7 M-2).
+    pub(super) container_up_waiting: Option<UpRequest>,
     /// Whether the poll timer is set.
     poll_timer: bool,
     /// How often the poll timer runs.
@@ -117,6 +155,7 @@ impl RemoteState {
             askpass_held: VecDeque::new(),
             listing_containers: false,
             container_log: None,
+            container_origin: None,
             startup: None,
             container_up_waiting: None,
             poll_timer: false,
@@ -343,7 +382,7 @@ impl Editor {
                 for (_, action) in ready {
                     match action {
                         Pending::Line(line) => self.run_ex(&line),
-                        Pending::Tab(name) => self.open_env_tab(&name),
+                        Pending::Tab(name, tab) => self.open_env_tab(&name, tab),
                         Pending::Commands(commands) => self.run_commands(commands),
                         Pending::Startup => self.startup_env_settled(),
                     }
@@ -405,7 +444,7 @@ impl Editor {
                 } else {
                     format!("{SSH_SCHEME}{rest}")
                 };
-                self.open_env_tab(&name);
+                self.open_env_tab(&name, TabUse::New);
             }
             "reconnect" | "disconnect" => {
                 let env = match self.env_argument(rest) {
@@ -479,8 +518,9 @@ impl Editor {
     }
 
     /// Opens a tab page whose working location is `name`'s (`:Remote ssh`,
-    /// `:Container attach`).
-    fn open_env_tab(&mut self, name: &str) {
+    /// `:Container attach`), or makes the current tab page's if `tab` allows and it shows only
+    /// the empty buffer of startup.
+    pub(super) fn open_env_tab(&mut self, name: &str, tab: TabUse) {
         let remote = match RemoteName::parse(name) {
             Ok(Some(remote)) => remote,
             Ok(None) => {
@@ -497,7 +537,7 @@ impl Editor {
             Err(Unlocated::Connect(env)) => {
                 // Not through the command line: this also runs for a service's answer.
                 self.info(format!("guru: connecting to {env}"));
-                self.wait_for_env(env, Pending::Tab(name.to_owned()));
+                self.wait_for_env(env, Pending::Tab(name.to_owned(), tab));
                 return;
             }
             Err(Unlocated::Message(message)) => {
@@ -505,7 +545,15 @@ impl Editor {
                 return;
             }
         };
-        self.new_tab(self.tab_index + 1);
+        self.open_location_tab(location, tab);
+    }
+
+    /// Opens a tab page whose working location is `location`, or makes it the current tab
+    /// page's if `tab` allows and the tab page shows only the empty buffer of startup.
+    pub(super) fn open_location_tab(&mut self, location: Location, tab: TabUse) {
+        if tab == TabUse::New || !self.startup_tab_reusable() {
+            self.new_tab(self.tab_index + 1);
+        }
         self.previous_cwd = self.current_dir().cloned();
         self.set_dir(DirScope::Tab, location.clone());
         self.effects.push(Effect::CheckDirectory {
@@ -516,7 +564,8 @@ impl Editor {
         self.redraw = true;
     }
 
-    /// `:Container attach [name]` and `:Container up [config]` (design §10.4).
+    /// `:Container attach [name]`, `:Container detect`, and `:Container up [config]` (design
+    /// §10.4).
     pub(super) fn ex_container(&mut self, args: &str) {
         let args = args.trim();
         let (action, rest) = match args.split_once(char::is_whitespace) {
@@ -531,11 +580,12 @@ impl Editor {
             }
             "attach" => {
                 let name = rest.strip_prefix("container://").unwrap_or(rest);
-                self.open_env_tab(&format!("container://{name}"));
+                self.open_env_tab(&format!("container://{name}"), TabUse::New);
             }
+            "detect" if rest.is_empty() => self.container_detect(),
             "up" => self.container_up(rest),
             _ => self.error(format!(
-                "guru: :Container {args}: use attach [name] or up [config]"
+                "guru: :Container {args}: use attach [name], detect, or up [config]"
             )),
         }
     }
@@ -551,7 +601,7 @@ impl Editor {
             Ok(list) if list.len() == 1 => {
                 if let Some(only) = list.first() {
                     let name = format!("container://{}", only.name);
-                    self.open_env_tab(&name);
+                    self.open_env_tab(&name, TabUse::New);
                 }
             }
             Ok(list) => {
@@ -574,12 +624,11 @@ impl Editor {
 
     /// `:Container up [config]`: starts the devcontainer of the local working directory.
     fn container_up(&mut self, config: &str) {
-        if self.remote.container_log.is_some() {
-            self.error("guru: :Container up is already running");
+        if !self.container_up_free() {
             return;
         }
-        if self.remote.container_up_waiting.is_some() {
-            self.error("guru: :Container up is waiting for the trust question");
+        if !self.devcontainer_yields_to_container_up() {
+            self.error(super::devcontainer::QUESTION_OPEN);
             return;
         }
         let Some(dir) = self.current_dir().cloned() else {
@@ -605,21 +654,53 @@ impl Editor {
         // The devcontainer CLI runs the folder's `initializeCommand` on this machine and
         // starts the container as `devcontainer.json` says (privileged, mounting any host
         // path), so it runs only in a trusted folder (review M7 M-2).
-        match self.trust_of(EnvId::Local, &dir.path) {
-            Some(true) => self.start_container_up(dir.path, config),
+        let request = UpRequest {
+            workspace: dir.path,
+            config,
+            origin: UpOrigin::Command,
+        };
+        match self.trust_of(EnvId::Local, &request.workspace) {
+            Some(true) => self.start_container_up(request),
             Some(false) => {
                 self.error("guru: :Container up needs a trusted folder (:Trust asks again)");
             }
-            None => {
-                self.remote.container_up_waiting = Some((dir.path.clone(), config));
-                self.ask_trust(EnvId::Local, &dir.path);
-            }
+            None => self.wait_for_container_up_trust(request),
         }
     }
 
-    /// Runs `:Container up` in `workspace`, a trusted folder.
-    fn start_container_up(&mut self, workspace: EnvPath, config: Option<EnvPath>) {
+    /// Whether the Dev Containers CLI is free to run: no `:Container up` runs or waits for its
+    /// trust question. If not, says so as `:Container up` does.
+    pub(super) fn container_up_free(&mut self) -> bool {
+        if self.remote.container_log.is_some() {
+            self.error("guru: :Container up is already running");
+            false
+        } else if self.remote.container_up_waiting.is_some() {
+            self.error("guru: :Container up is waiting for the trust question");
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Asks the trust question about `request`'s folder, which it waits for.
+    pub(super) fn wait_for_container_up_trust(&mut self, request: UpRequest) {
+        let workspace = request.workspace.clone();
+        self.remote.container_up_waiting = Some(request);
+        self.ask_trust(EnvId::Local, &workspace);
+    }
+
+    /// Runs the Dev Containers CLI as `request` says, in a trusted folder.
+    pub(super) fn start_container_up(&mut self, request: UpRequest) {
+        let UpRequest {
+            workspace,
+            config,
+            origin,
+        } = request;
+        if matches!(origin, UpOrigin::Offer { .. }) {
+            self.devcontainer_starting();
+        }
         self.remote.container_log = Some(String::new());
+        self.remote.container_origin = Some(origin);
         self.info(format!("guru: starting the devcontainer of {workspace}"));
         self.effects
             .push(Effect::Remote(Box::new(RemoteCommand::ContainerUp {
@@ -628,36 +709,46 @@ impl Editor {
             })));
     }
 
-    /// The line the trust question about `root` adds when `:Container up` waits for it.
+    /// The line the trust question about `root` adds when `:Container up`, or the start of a
+    /// devcontainer from the offer, waits for it.
     pub(super) fn container_up_question(&self, env: &EnvId, root: &EnvPath) -> Option<String> {
-        let (workspace, _) = self.remote.container_up_waiting.as_ref()?;
-        (env.is_local() && covers(root, workspace)).then(|| {
-            format!(
-                ":Container up would run the devcontainer CLI in {workspace}: its \
-                 devcontainer.json can run commands on this machine (initializeCommand) and \
-                 give the container any of its files."
-            )
-        })
+        let request = self.remote.container_up_waiting.as_ref()?;
+        let workspace = &request.workspace;
+        if !(env.is_local() && covers(root, workspace)) {
+            return None;
+        }
+        let what = match request.origin {
+            UpOrigin::Command => ":Container up would run the devcontainer CLI",
+            UpOrigin::Offer { .. } => "Starting the devcontainer would run the Dev Containers CLI",
+        };
+        Some(format!(
+            "{what} in {}: its devcontainer.json can run commands on this machine \
+             (initializeCommand) and give the container any of its files.",
+            make_visible(&workspace.to_string())
+        ))
     }
 
     /// The trust question about `root` was answered: `:Container up`, if it waits for that
-    /// folder, runs if it is trusted now, and is dropped if not.
+    /// folder, runs if it is trusted now, and is dropped if not; a start from the offer
+    /// returns to the offer's question.
     pub(super) fn container_up_trust_answered(&mut self, env: &EnvId, root: &EnvPath) {
         let waits = self
             .remote
             .container_up_waiting
             .as_ref()
-            .is_some_and(|(workspace, _)| env.is_local() && covers(root, workspace));
+            .is_some_and(|request| env.is_local() && covers(root, &request.workspace));
         if !waits {
             return;
         }
-        let Some((workspace, config)) = self.remote.container_up_waiting.take() else {
+        let Some(request) = self.remote.container_up_waiting.take() else {
             return;
         };
-        if self.trust_of(EnvId::Local, &workspace) == Some(true) {
-            self.start_container_up(workspace, config);
-        } else {
+        if self.trust_of(EnvId::Local, &request.workspace) == Some(true) {
+            self.start_container_up(request);
+        } else if request.origin == UpOrigin::Command {
             self.error("guru: :Container up needs a trusted folder");
+        } else {
+            self.devcontainer_trust_refused();
         }
     }
 
@@ -687,16 +778,28 @@ impl Editor {
     /// `:Container up` ended: a tab page opens in the container's workspace, or the log is
     /// shown.
     fn container_up_done(&mut self, result: Result<ContainerUp, String>) {
+        if self.remote.container_log.is_none() {
+            // No run was started, or its end was reported already.
+            return;
+        }
         let log = self.remote.container_log.take().unwrap_or_default();
-        match result {
-            Ok(up) => {
+        let origin = self
+            .remote
+            .container_origin
+            .take()
+            .unwrap_or(UpOrigin::Command);
+        match (result, origin) {
+            (Ok(up), UpOrigin::Command) => {
                 let mut name = format!("container://{}", up.container);
                 if let Some(workspace) = up.workspace.filter(|w| w.starts_with('/')) {
                     name.push_str(&workspace);
                 }
-                self.open_env_tab(&name);
+                self.open_env_tab(&name, TabUse::New);
             }
-            Err(message) => {
+            (Ok(up), UpOrigin::Offer { root, start }) => {
+                self.devcontainer_started(&up, &root, &start);
+            }
+            (Err(message), origin) => {
                 let mut lines: Vec<(super::MessageKind, String)> = log
                     .lines()
                     .map(|l| (super::MessageKind::Info, l.to_owned()))
@@ -705,6 +808,13 @@ impl Editor {
                     super::MessageKind::Error,
                     format!("guru: :Container up failed: {message}"),
                 ));
+                if origin != UpOrigin::Command {
+                    lines.push((
+                        super::MessageKind::Info,
+                        ":Container detect offers again".to_owned(),
+                    ));
+                    self.devcontainer_start_failed();
+                }
                 self.open_output(lines);
                 self.failed = true;
             }

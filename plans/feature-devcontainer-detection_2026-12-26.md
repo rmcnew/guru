@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| **Status** | Ready for implementation: decisions settled, the review of 2026-12-27 addressed, and every public item approved (2026-12-27) |
-| **Date** | 2026-12-26, revised 2026-12-27 |
+| **Status** | Built: phases P1 to P4 (2026-12-31), corrected after the code review (2027-01-01). The design as built is in the [design note](../designs/devcontainer-detection_2026-12-31.md) |
+| **Date** | 2026-12-26, revised 2026-12-27, 2026-12-31, and 2027-01-01 |
 | **Feature** | Offer to start a project's devcontainer, or reuse the one that exists, and connect to it when guru opens the project |
 | **Builds on** | Design §10.4 and §17.1 of the [initial design](../designs/completed/initial_design_2026-12-13.md); plan M7.4 and M7.5 of the [implementation plan](completed/implementation_plan_2026-12-16.md) |
-| **Related documents** | [AGENTS.md](../AGENTS.md), [rust-instructions.md](../rust-instructions.md), [security review](../designs/completed/security_review_2026-12-25.md) |
+| **Related documents** | [AGENTS.md](../AGENTS.md), [rust-instructions.md](../rust-instructions.md), [security review](../designs/completed/security_review_2026-12-25.md), [design note](../designs/devcontainer-detection_2026-12-31.md) |
 
 This plan adds automatic detection of devcontainer configurations. It describes what the user
 sees, how the work divides between the editor core and the services, the new types and
@@ -125,7 +125,7 @@ Revised on 2026-12-27, when the maintainer settled D2 and D3. The IDs are kept.
 | Project configuration search | [`config/project.rs`](../src/config/project.rs): `find_project` | The pattern for walking up from the working directory through an `EnvHandle` |
 | Pickers fed by the core | [`core/editor/picker.rs`](../src/core/editor/picker.rs): `open_items_picker`, `close_picker`, `pick`, `export_picker`; `PickerSource::AgentSessions`, `PickTarget::CodeAction` | The list of configurations. `pick` closes the picker before it acts on the target. `export_picker` (`<C-q>`) refuses only the command and help lists |
 | Remote tab pages | `open_env_tab`, `Pending::Tab`; `directory_checked` ([`core/editor/wincmd.rs`](../src/core/editor/wincmd.rs)) | Opening a tab page at a container location once it has connected. A tab directory that does not exist is taken back, and the tab page falls back to the global, local, directory |
-| Waiting for a free command line | `next_askpass`, and the calls at the end of `Editor::handle` ([`core/editor/mod.rs`](../src/core/editor/mod.rs)); `pending_keys`, `waits_for_mapping`, `has_typeahead`, `holds_input`, `startup_commands` | When to show the question. `next_askpass` lets an open picker through on purpose, so its gate is not enough here |
+| Waiting for a free command line | `next_askpass`, and the calls at the end of `Editor::handle` ([`core/editor/mod.rs`](../src/core/editor/mod.rs)); `ready_for_check` (which includes `pending_keys`, `waits_for_mapping`, and `in_frame`), the typeahead, `holds_input`, `startup_commands` | When to show the question. `next_askpass` lets an open picker through on purpose, so its gate is not enough here |
 | File metadata | `FileStat` ([`env/mod.rs`](../src/env/mod.rs)) | The permission bits (`mode`); it has no owner yet |
 | Display of outside text | `make_visible` ([`core/text/display.rs`](../src/core/text/display.rs)); `unicode-segmentation` | Showing control characters visibly, and cutting at grapheme clusters |
 | `[container]` | [`config/mod.rs`](../src/config/mod.rs): `parse_container`; project files may not set it ([`config/project.rs`](../src/config/project.rs)) | Where the new setting goes, kept out of project files (G21) |
@@ -197,7 +197,11 @@ The first line varies:
   in discovery order.
 - When the question returns because the folder is not trusted
   ([§4.3](#43-start-devcontainer), step 2), the note
-  `Starting the devcontainer needs a trusted folder.` comes first, on a line of its own.
+  `Starting the devcontainer needs a trusted folder (:Trust {folder} asks again).` comes
+  first, on a line of its own. `{folder}` is the folder whose decision holds the start back:
+  the root's, one above it, or the working directory's under either of its names (code review
+  M-3). `:Trust` without an argument acts on the devcontainer project's root when the current
+  file or working directory is in it.
 
 The prompt's message may span lines, so every part that comes from outside guru (`{root}`,
 `{file}`, `{name}`, and folder names) goes through `make_visible` before the message is put
@@ -371,8 +375,9 @@ as another user's.
   and reports its own errors. guru never reads past the limit.
 - **Not readable as JSON.** A file that is not UTF-8 or not valid JSON with comments is still a
   configuration, without a name, for the same reason.
-- **Subfolders.** At most 32 subfolder configurations are collected; the rest are ignored, with
-  a log entry. A folder whose name is not a valid `EnvPath` is skipped.
+- **Subfolders.** At most 32 subfolder configurations are collected, from at most the first 256
+  subfolders examined, with a configuration or without (code review M-2); the rest are
+  ignored, with a log entry. A folder whose name is not a valid `EnvPath` is skipped.
 - **Other errors.** Any other error (permission denied, a loop of links) ends the search. The
   answer carries the error, which `:Container detect` shows and the automatic offer only logs.
 
@@ -472,23 +477,29 @@ computes the location, and `container_up_done` uses it.
 end of `Editor::handle`, after `next_trust_question()` and `next_askpass()`:
 
 - Normal mode, with no prompt, input line, `:s` confirmation, output window, picker, or popup
-  (completion, hover, signature) open. Unlike `next_askpass`, the picker holds the question
-  back, because `process_key` gives keys to a prompt before the picker.
-- No keys pending: no partly typed command, count, or operator (`parser.pending_keys()`), no
-  keys waiting for a longer mapping (`waits_for_mapping`), no keys from a macro or repeat
-  (`has_typeahead`), and no input held back (`holds_input`: the clipboard, a shell command,
-  startup, a file being read).
+  (completion, hover, signature) open, no insert session, and no `:g`, `:normal`, `:cdo`, or
+  rest of a line under way (`ready_for_check`, code review M-1). Unlike `next_askpass`, the
+  picker holds the question back, because `process_key` gives keys to a prompt before the
+  picker.
+- No keys pending: no partly typed command, count, or operator (`pending_keys`), no keys
+  waiting for a longer mapping (`waits_for_mapping`), nothing in the typeahead (keys from a
+  macro or repeat, and typed keys left when a slice of the typeahead ran out of time), and no
+  input held back (`holds_input`: the clipboard, a shell command, startup, a file being read).
 - No startup commands left to run (`startup_commands`).
 - No askpass prompt shown or queued (`remote.askpass`, `remote.queued`).
 - No `:Container up` running or waiting for its trust question (`remote.container_log`,
   `remote.container_up_waiting`).
 - Startup is not waiting for remote environments.
-- No trust question is queued, and the project configuration is no longer being looked for
+- No trust question is queued, `:Trust` is not reading the approved copy of a changed project
+  configuration, and the project configuration is no longer being looked for
   (`project_pending` is false).
+- No agent question is waiting.
 
 For the automatic offer (`origin` is `Auto`), before the question is first shown: if `typed` is
-set, the flow ends with the message of [§4.1](#41-when-guru-offers) instead. `process_key` sets
-`typed` for every key that does not go to a prompt.
+set, the flow ends with the message of [§4.1](#41-when-guru-offers) instead, once the same
+conditions hold, so that the message does not replace another view's. `process_key` sets
+`typed` for every key that does not go to a prompt, and `handle_key` for every key held while
+input waits, even one an interrupt then drops; pastes count alike.
 
 #### 5.6.2 States
 
@@ -632,7 +643,7 @@ pub fn workspace_in_container(remote_folder: &EnvPath, root: &EnvPath, start: &E
 | A key typed for something else starts a container | The question waits until the editor is idle (§5.6.1), and the automatic offer becomes a message once the user has typed | `the_offer_waits_for_an_open_picker`, `keys_typed_before_the_offer_turn_it_into_a_message` |
 | Escape sequences or line breaks in `name` or folder names add fake lines to the question | Every outside part goes through `make_visible` before the message is put together; names are cut at 60 grapheme clusters | snapshot `devcontainer_offer_with_control_characters`, `a_name_with_line_breaks_stays_on_one_line` |
 | A container labelled to look like the project's is reused | The CLI picks the container by its labels. Anyone who can run containers as the user can already act as the user. Documented in the help | — |
-| Resource exhaustion: a huge file, many folders, a pipe named `devcontainer.json` | 1 MiB files, never read past; 32 configurations; regular files only | `discovery_limits_hold`, `a_pipe_is_skipped` |
+| Resource exhaustion: a huge file, many folders, a pipe named `devcontainer.json` | 1 MiB files, never read past; 256 subfolders examined, 32 configurations kept; regular files only | `discovery_limits_hold`, `discovery_examines_at_most_256_subfolders`, `a_pipe_is_skipped` |
 | An offer used to persuade the user to start a hostile container | The default is "Do nothing", and "Start" still asks the trust question, which names `initializeCommand` | `escape_does_nothing` |
 | Parser bugs | Fuzz target `fuzz_devcontainer_json` | `tests/fuzz.rs` |
 
@@ -644,7 +655,8 @@ the review in `designs/completed/` stays frozen ([Q4](#12-open-questions-and-lat
 ## 7. Responsiveness and Performance
 
 - **Discovery** runs in the file service after the first frame: for each directory walked, a
-  `stat` and a candidate check, and at most 3 + 32 small files. NFR-2 (startup) is unaffected.
+  `stat` and a candidate check, at most 256 subfolders looked up, and at most 3 + 32 small
+  files. NFR-2 (startup) is unaffected.
   P4 confirms this with `measure_startup_latency_and_memory` in `tests/pty.rs`.
 - **Starting** keeps `:Container up`'s behavior: a one-hour timeout, and the log streamed in
   bounded lines. Reusing a running container takes the CLI a few seconds; the editor stays
@@ -951,3 +963,5 @@ was checked against the code before the plan was changed.
 | 2026-12-27 | The maintainer approved the public items of §5.7. Addressed the review of the same day (§15): canonical discovery, the ownership rule (D10, `FileStat::owner`), links and candidates, the gate before the question and the rule for keys typed earlier, answers from a busy file service, `"always"` inside a container, the picker's order and `<C-q>`, tab reuse decided at the end of a start, the subdirectory fallback, `parse_config_name`, and sanitized parts of the question. Added R11, R12, Q8, and Q9; refined D4, D5, D7, and D9. |
 | 2026-12-27 | The maintainer approved D10 and the public items the review changed or added. The plan is ready for P1. |
 | 2026-12-28 | P1 implemented, then corrected after its code review (`code_reviews/feature-devcontainer-detection.md`): names lose the whitespace around them before the cut, so they are never blank; paths with a `..` component are refused at `DevcontainerProject::new`; a comma that follows no value stays an error; a `name` that is not a string is skipped without being built; `//` comments end at a carriage return; and a byte-order mark is dropped before parsing (§5.3, §5.8, §8). |
+| 2026-12-31 | P2 to P4 implemented. Discovery, `FileStat::owner`, and `[container] detect` (P2); the offer, `:Container detect`, and the picker of configurations (P3); end-to-end tests, real-program tests of the CLI's reuse rule, the startup measurement (the question is shown 30 ms after the process starts, as is the first frame), and the documentation, with a design note for the §10.4 rows and the security table while Q4 is open (P4). Differences from the plan: `files::ServiceConfig` gained `home` and `uid`; `:Container up` is refused while an offer the user was asked, or `:Container detect`, is under way, and an automatic offer not yet asked gives way to it; an end of `:Container up` with no run under way is ignored; pasted text counts as typed, except at a question; the real-program tests drive the editor core with the real services, because the `remote` CI job runs only `tests/remote.rs`. |
+| 2027-01-01 | Corrected after the code review of P2 to P4 (`code_reviews/feature-devcontainer-detection.md`): the tests' project folders have a mode of their own, checked again under `umask 000` (H-1); the question, and the message of the automatic offer, wait for typed keys still queued, a command under way, `:Trust` reading a changed configuration, and agent questions, and keys held while input waits count as typed (M-1, §5.6.1); discovery examines at most 256 subfolders (M-2, §5.2); the trust note names the folder whose decision holds the start back, and `:Trust` acts on the devcontainer project's root (M-3, §4.2); a tab page with a directory of its own is not reused, and `+Container up` holds the automatic offer back (L-1); `MemoryEnv` and the local environment report a loop of links as `SymlinkLoop` (L-2). The corrections and their tests are listed in the design note. |

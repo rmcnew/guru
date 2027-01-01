@@ -157,7 +157,7 @@ agent this machine's files, credentials, or control, not only `EnvId::Local`.
 | Layering test | [`tests/layering.rs`](../tests/layering.rs) | It collects paths of two or more segments, ignores glob imports, and matches forbidden prefixes (review M-5). It will gain an identifier check for `src/acp/` |
 | `Environment` trait | [`env/mod.rs`](../src/env/mod.rs) | It gains `agent_host_facts`, whose default fails closed, and `EnvOp` gains `HostCheck` |
 | Devcontainer pure side | [`core/devcontainer.rs`](../src/core/devcontainer.rs): `workspace_in_container` (done, devcontainer plan P1) | Used by P5 to open the agent at the right place in the container |
-| Devcontainer discovery and question | Devcontainer plan P2 and P3 | Not built yet. P5 here depends on them |
+| Devcontainer discovery and question | Devcontainer plan P2 and P3: [`files/devcontainer.rs`](../src/files/devcontainer.rs), [`core/editor/devcontainer.rs`](../src/core/editor/devcontainer.rs) | Built after this plan was written. P5 here depends on them |
 | Random tokens | [`app/askpass.rs`](../src/app/askpass.rs): `random_token` (256 bits, hex) | Moves to `env`, so that both the askpass helper and the SSH probe use it |
 | Tests | `core/editor/agent_tests.rs`, `acp/tests.rs`, and an inline test in `acp/service.rs` use `EnvId::Local`; `tests/pty.rs` (`run_agent_turn`) runs the fake ACP agent locally | They move to container and SSH ids, and to a fake container engine ([§9](#9-test-plan)) |
 

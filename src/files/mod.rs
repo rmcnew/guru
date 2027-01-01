@@ -2,6 +2,7 @@
 //! §5.6).
 
 mod decode;
+mod devcontainer;
 mod encode;
 mod load;
 mod service;

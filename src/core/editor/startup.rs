@@ -87,6 +87,10 @@ impl Editor {
     /// In debug and test builds, panics if a command leaves the cursor off a character of its
     /// buffer (contract violation).
     pub fn start(&mut self, startup: Startup) -> Vec<Effect> {
+        // Programs start an editor with a file to edit, and `+{command}` names a task: the
+        // devcontainer offer would interrupt them.
+        self.devcontainer
+            .set_arguments(!startup.files.is_empty() || !startup.commands.is_empty());
         let mut waiting: Vec<EnvId> = Vec::new();
         for file in &startup.files {
             if let StartupFile::Remote(name) = file

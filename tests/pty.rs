@@ -127,6 +127,18 @@ impl Guru {
         test_hooks: bool,
         path: Option<std::ffi::OsString>,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::start_in(home, None, args, test_hooks, path)
+    }
+
+    /// Starts guru as [`Guru::start_with_path`] does, in `dir`, a folder of the home, if
+    /// given: the home directory itself is never a devcontainer project.
+    fn start_in(
+        home: tempfile::TempDir,
+        dir: Option<&Path>,
+        args: &[&str],
+        test_hooks: bool,
+        path: Option<std::ffi::OsString>,
+    ) -> Result<Self, Box<dyn Error>> {
         let pty = native_pty_system().openpty(PtySize {
             rows: ROWS,
             cols: COLS,
@@ -135,7 +147,7 @@ impl Guru {
         })?;
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_guru"));
         cmd.args(args);
-        cmd.cwd(home.path());
+        cmd.cwd(dir.unwrap_or(home.path()));
         cmd.env("HOME", home.path());
         cmd.env("XDG_CONFIG_HOME", home.path().join("config"));
         cmd.env("XDG_STATE_HOME", home.path().join("state"));
@@ -144,6 +156,12 @@ impl Guru {
         cmd.env("XDG_RUNTIME_DIR", home.path().join("runtime"));
         cmd.env("TERM", "xterm-256color");
         cmd.env_remove("GURU_LOG");
+        // The variables that say guru runs inside a container, so that the tests behave the
+        // same in CI and in a devcontainer (which also has `/run/.containerenv`, so the
+        // devcontainer tests set `[container] detect = "always"`).
+        for name in ["container", "REMOTE_CONTAINERS", "CODESPACES"] {
+            cmd.env_remove(name);
+        }
         if let Some(path) = path {
             cmd.env("PATH", path);
         }
@@ -1147,6 +1165,190 @@ fn an_agent_is_never_started_in_a_local_folder() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// A container engine for the devcontainer tests: it records its arguments in `engine-calls`,
+/// `inspect --format` prints the container's name, `inspect` a running devcontainer, and
+/// `exec` runs the command on this machine, as [`FAKE_ENGINE`] does.
+const DEVCONTAINER_ENGINE: &str = r#"#!/bin/sh
+dir=$(dirname -- "$0")
+echo "$*" >> "$dir/engine-calls"
+case "$1" in
+inspect)
+  if [ "$2" = "--format" ]; then echo /fake; else cat "$dir/inspect.json"; fi ;;
+exec)
+  shift
+  while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+    case "$1" in
+      -w) cd -- "$2" || exit 126; shift ;;
+      -u|-e) shift ;;
+    esac
+    shift
+  done
+  shift 2
+  exec "$@" ;;
+*) exit 1 ;;
+esac
+"#;
+
+/// A Dev Containers CLI for the devcontainer tests: it records its arguments in `cli-calls`
+/// and, for `up`, prints a log line and the result, whose workspace folder is in `workspace`.
+const FAKE_DEVCONTAINER_CLI: &str = r#"#!/bin/sh
+dir=$(dirname -- "$0")
+echo "$*" >> "$dir/cli-calls"
+case "$1" in
+up)
+  echo "Container started" >&2
+  printf '{"outcome":"success","containerId":"%s","remoteUser":"root","remoteWorkspaceFolder":"%s"}\n' \
+    "$(cat "$dir/id")" "$(cat "$dir/workspace")" ;;
+*) exit 1 ;;
+esac
+"#;
+
+/// Makes `project` in `home`, with a `devcontainer.json` named "Fake", writes the fake engine
+/// and CLI into `home/tools`, and guru's configuration with them and `detect = "always"`.
+/// Returns the folder of the fake programs, where they record their calls.
+fn devcontainer_project(home: &Path, project: &Path) -> Result<std::path::PathBuf, Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(project.join(".devcontainer"))?;
+    // Discovery never examines a folder everyone may write, which a folder made without a
+    // mode is under `umask 000` (review H-1).
+    for folder in project.ancestors().take_while(|folder| *folder != home) {
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755))?;
+    }
+    std::fs::write(
+        project.join(".devcontainer/devcontainer.json"),
+        "// A comment, as devcontainer.json may have.\n{\"name\": \"Fake\", \"image\": \"alpine\",}\n",
+    )?;
+    let tools = home.join("tools");
+    std::fs::create_dir_all(&tools)?;
+    let id = "0123456789abcdef".repeat(4);
+    let folder = project.display().to_string();
+    let inspect = format!(
+        r#"[{{"Id":"{id}","Name":"/fake","State":{{"Running":true}},
+"Config":{{"WorkingDir":"/","Env":[],"Labels":{{"devcontainer.local_folder":{folder:?}}}}},
+"Mounts":[],"HostConfig":{{}}}}]"#
+    );
+    std::fs::write(tools.join("inspect.json"), inspect)?;
+    std::fs::write(tools.join("id"), &id)?;
+    // `exec` runs commands here, so the project's folder is the container's workspace.
+    std::fs::write(tools.join("workspace"), &folder)?;
+    let engine = tools.join("podman");
+    std::fs::write(&engine, DEVCONTAINER_ENGINE)?;
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755))?;
+    let cli = tools.join("devcontainer");
+    std::fs::write(&cli, FAKE_DEVCONTAINER_CLI)?;
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755))?;
+    let config_dir = home.join("config/guru");
+    std::fs::create_dir_all(&config_dir)?;
+    std::fs::write(
+        config_dir.join("config.toml"),
+        format!(
+            "[container]\ndetect = \"always\"\nengine = {:?}\ndevcontainer = {:?}\n",
+            engine.display().to_string(),
+            cli.display().to_string()
+        ),
+    )?;
+    Ok(tools)
+}
+
+#[test]
+fn the_devcontainer_offer_closes_on_escape() -> Result<(), Box<dyn Error>> {
+    // Plan feature-devcontainer-detection P4: guru started in a project with a devcontainer
+    // configuration offers to start it; "Do nothing" runs nothing.
+    let home = tempfile::tempdir()?;
+    let project = home.path().join("project");
+    let tools = devcontainer_project(home.path(), &project)?;
+    let mut guru = Guru::start_in(home, Some(&project), &[], false, None)?;
+    guru.wait_for("has a devcontainer configuration: .devcontainer/devcontainer.json (\"Fake\")")?;
+    guru.wait_for("[D]o nothing, (S)tart devcontainer:")?;
+    guru.type_keys("\x1b")?;
+    guru.wait_for_gone("(S)tart devcontainer")?;
+    guru.type_keys(":qa!\r")?;
+    assert_eq!(guru.wait_exit()?, 0);
+    assert!(!tools.join("cli-calls").exists(), "the CLI never ran");
+    assert!(!tools.join("engine-calls").exists(), "the engine never ran");
+    Ok(())
+}
+
+#[test]
+fn the_devcontainer_offer_starts_and_connects() -> Result<(), Box<dyn Error>> {
+    // "Start devcontainer" asks the trust question about the undecided project, runs the CLI
+    // with the configuration, and opens the container's workspace in the startup tab page.
+    let home = tempfile::tempdir()?;
+    let project = home.path().join("project");
+    let tools = devcontainer_project(home.path(), &project)?;
+    std::fs::write(project.join("README.md"), "inside the container\n")?;
+    let mut guru = Guru::start_in(home, Some(&project), &[], false, None)?;
+    guru.wait_for("[D]o nothing, (S)tart devcontainer:")?;
+    guru.type_keys("s")?;
+    guru.wait_for("Starting the devcontainer would run the Dev Containers CLI in")?;
+    assert!(
+        !tools.join("cli-calls").exists(),
+        "the CLI waits for the trust question"
+    );
+    guru.type_keys("t")?;
+    let folder = project.display().to_string();
+    guru.wait_for(&format!("container://fake{folder}"))?;
+    let calls = std::fs::read_to_string(tools.join("cli-calls"))?;
+    let config = project.join(".devcontainer/devcontainer.json");
+    assert!(
+        calls.contains(&format!(
+            "up --workspace-folder {folder} --docker-path {} --config {}",
+            tools.join("podman").display(),
+            config.display()
+        )),
+        "{calls}"
+    );
+    // The working directory is the container's, in the same tab page.
+    guru.type_keys(":pwd\r")?;
+    guru.wait_for(&format!("container://fake{folder}"))?;
+    guru.type_keys(":e README.md\r")?;
+    guru.wait_for("inside the container")?;
+    guru.wait_for(&format!("container://fake{folder}/README.md"))?;
+    guru.type_keys(":tabs\r")?;
+    guru.wait_for("Tab page 1")?;
+    assert!(
+        !guru.screen().iter().any(|row| row.contains("Tab page 2")),
+        "no second tab page:\n{}",
+        guru.screen().join("\n")
+    );
+    guru.type_keys("q")?;
+    guru.type_keys(":qa!\r")?;
+    assert_eq!(guru.wait_exit()?, 0);
+    Ok(())
+}
+
+/// The variable that marks the child process of `the_devcontainer_tests_pass_whatever_the_umask`.
+const UMASK_CHILD: &str = "GURU_TEST_UMASK_CHILD";
+
+#[test]
+fn the_devcontainer_tests_pass_whatever_the_umask() -> Result<(), Box<dyn Error>> {
+    // Review H-1: the devcontainer tests run again in a child process with `umask 000`, where
+    // a folder made without a mode is one everyone may write, which discovery never examines.
+    use std::os::unix::fs::PermissionsExt;
+    let name = "the_devcontainer_tests_pass_whatever_the_umask";
+    if std::env::var_os(UMASK_CHILD).is_some() {
+        let probe = tempfile::tempdir()?;
+        let mode = std::fs::metadata(probe.path())?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o777, "the child runs with umask 000");
+        the_devcontainer_offer_closes_on_escape()?;
+        return the_devcontainer_offer_starts_and_connects();
+    }
+    let output = std::process::Command::new("sh")
+        .args(["-c", "umask 000 && exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe()?)
+        .args([name, "--exact"])
+        .env(UMASK_CHILD, "1")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains(&format!("{name} ... ok")), "{stdout}");
+    Ok(())
+}
+
 fn recovery_dirs(home: &Path) -> Vec<std::path::PathBuf> {
     ["state/guru/recovery", "runtime/guru/recovery"]
         .iter()
@@ -1365,6 +1567,21 @@ fn measure_startup_latency_and_memory() -> Result<(), Box<dyn Error>> {
     guru.type_keys(":q\r")?;
     let _ = guru.wait_exit()?;
 
+    // NFR-2 in a project with a devcontainer configuration, without file arguments (plan
+    // feature-devcontainer-detection §7): discovery runs after the first frame, and the
+    // question follows it.
+    let home = tempfile::tempdir()?;
+    let project = home.path().join("project");
+    devcontainer_project(home.path(), &project)?;
+    let started = Instant::now();
+    let mut guru = Guru::start_in(home, Some(&project), &[], false, None)?;
+    guru.wait_for_closely("(S)tart devcontainer")?;
+    let offered = started.elapsed();
+    guru.type_keys("\x1b")?;
+    guru.wait_for_gone("(S)tart devcontainer")?;
+    guru.type_keys(":q\r")?;
+    let _ = guru.wait_exit()?;
+
     // NFR-3: a 100 MiB file, until its text is shown.
     let line = "the quick brown fox jumps over the lazy dog, again and again\n";
     let lines = 100 * 1024 * 1024 / line.len();
@@ -1402,6 +1619,7 @@ fn measure_startup_latency_and_memory() -> Result<(), Box<dyn Error>> {
     let kib =
         |rss: Option<u64>| rss.map_or_else(|| "n/a".to_string(), |k| format!("{} MiB", k / 1024));
     println!("startup, 10,000 lines (NFR-2, < 100 ms): {startup:.1?}");
+    println!("startup to the devcontainer question, no arguments: {offered:.1?}");
     println!("open, 100 MiB (NFR-3, < 2 s): {huge_open:.1?}");
     println!(
         "keystroke to frame, 1,000,000 lines (NFR-1, p99 < 16 ms): median {:.2?}, p95 {:.2?}, \

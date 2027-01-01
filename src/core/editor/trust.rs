@@ -56,6 +56,34 @@ impl Editor {
             .map(|r| r.decision == TrustDecision::Trusted)
     }
 
+    /// The folder whose decision makes `path` not trusted, if one does: the outermost "Not
+    /// now" of this session that covers it (each must be taken back before `path` can be
+    /// trusted), else the kept "Don't trust" that decides it. `:Trust {folder}` asks about
+    /// it again.
+    pub(super) fn refusing_folder(&self, env: EnvId, path: &EnvPath) -> Option<EnvPath> {
+        let declined = self
+            .trust
+            .declined
+            .iter()
+            .filter(|(e, root)| *e == env && covers(root, path))
+            .map(|(_, root)| root)
+            .min_by_key(|root| root.as_bytes().len());
+        if let Some(root) = declined {
+            return Some(root.clone());
+        }
+        self.trust
+            .store
+            .lookup(env, path)
+            .filter(|r| r.decision != TrustDecision::Trusted)
+            .and_then(SavedTrust::root_path)
+    }
+
+    /// Whether `:Trust` waits for the approved copy of the project configuration, before it
+    /// asks its question.
+    pub(super) fn trust_config_diff_waiting(&self) -> bool {
+        self.trust.config_diff.is_some()
+    }
+
     /// The trust records, for the state file.
     pub(super) fn trust_records(&self) -> Vec<SavedTrust> {
         self.trust.store.records().to_vec()
@@ -77,6 +105,12 @@ impl Editor {
                 .push(Effect::FindProjectConfig { dir: dir.path });
             self.trust.project_pending = true;
         }
+        self.devcontainer_state_loaded();
+    }
+
+    /// Whether trust questions wait for the prompt.
+    pub(super) fn trust_questions_waiting(&self) -> bool {
+        !self.trust.queue.is_empty()
     }
 
     /// Asks whether to trust a project, now or once the prompt is free.
@@ -365,9 +399,10 @@ impl Editor {
 
     /// The project root `:Trust` acts on, with its environment: `dir` if given, else the
     /// project the current buffer's file is in (its working directory's, if it has no file):
-    /// the project of the project configuration, if it covers that place, else the root of
-    /// the buffer's language servers, else its Git repository, else the working directory
-    /// (or the project or repository holding it). The project configuration is found from
+    /// the project of the project configuration, if it covers that place, else the
+    /// devcontainer project found, if it covers that place, else the root of the buffer's
+    /// language servers, else its Git repository, else the working directory (or the project
+    /// or repository holding it). The project configuration is found from
     /// a local working directory only, so a file in another environment is never in its
     /// project (review M7 H-2).
     fn trust_target(&mut self, dir: Option<&str>) -> Option<(EnvId, EnvPath)> {
@@ -377,7 +412,7 @@ impl Editor {
         let buffer = self.window.buffer();
         let file = self.buffers.get(buffer).and_then(|b| b.location()).cloned();
         let place = file.or_else(|| self.current_dir().cloned());
-        if let Some(root) = place.as_ref().and_then(|p| self.project_root_at(p)) {
+        if let Some(root) = place.as_ref().and_then(|p| self.local_project_root_at(p)) {
             return Some((EnvId::Local, root));
         }
         let env = place.as_ref().map_or(EnvId::Local, |p| p.env.clone());
@@ -399,13 +434,22 @@ impl Editor {
             return Some((place.env.clone(), root));
         }
         let dir = self.current_dir().cloned()?;
-        if let Some(root) = self.project_root_at(&dir) {
+        if let Some(root) = self.local_project_root_at(&dir) {
             return Some((EnvId::Local, root));
         }
         let root = self
             .repo_root_at(dir.env.clone(), &dir.path)
             .unwrap_or(dir.path);
         Some((dir.env, root))
+    }
+
+    /// The root of the project configuration's project, if `place` is in it, else that of
+    /// the devcontainer project discovery found, if `place` is in it (review M-3: starting it
+    /// needs that root trusted, and from a folder below it or through a link `:Trust` would
+    /// otherwise ask about another).
+    fn local_project_root_at(&self, place: &Location) -> Option<EnvPath> {
+        self.project_root_at(place)
+            .or_else(|| self.devcontainer_root_at(place))
     }
 
     /// The root of the project configuration's project, if `place` is in it.

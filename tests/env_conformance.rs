@@ -396,3 +396,30 @@ async fn a_link_to_another_file_system_is_written_in_the_targets_directory()
     assert!(std::fs::symlink_metadata(&link)?.file_type().is_symlink());
     Ok(())
 }
+
+/// A loop of symbolic links is reported as one by every lookup, on this machine and in the
+/// fake (review L-2), and never as a missing file, which callers may skip.
+#[tokio::test]
+async fn a_loop_of_links_is_reported_by_every_lookup() -> Result<(), Box<dyn Error>> {
+    use guru::env::EnvErrorKind;
+
+    let tmp = tempfile::tempdir()?;
+    std::os::unix::fs::symlink("loop_b", tmp.path().join("loop_a"))?;
+    std::os::unix::fs::symlink("loop_a", tmp.path().join("loop_b"))?;
+    let local = EnvHandle::new(Arc::new(LocalEnv::new()));
+    let local_loop = EnvPath::from_local(&tmp.path().join("loop_a"))?;
+    let mem = MemoryEnv::new();
+    let mem_loop = EnvPath::new("/work/loop_a")?;
+    mem.add_symlink(&mem_loop, b"loop_b");
+    mem.add_symlink(&EnvPath::new("/work/loop_b")?, b"loop_a");
+    let memory = EnvHandle::new(Arc::new(mem));
+    for (env, path) in [(local, local_loop), (memory, mem_loop)] {
+        let kinds = [
+            env.stat(&path).await.err().map(|e| e.kind()),
+            env.read_to_end(&path, 16).await.err().map(|e| e.kind()),
+            env.canonicalize(&path).await.err().map(|e| e.kind()),
+        ];
+        assert_eq!(kinds, [Some(EnvErrorKind::SymlinkLoop); 3], "{path}");
+    }
+    Ok(())
+}

@@ -373,6 +373,7 @@ fn stat_of(meta: &MetaData) -> FileStat {
         modified: meta.modified().map(|t| t.as_system_time()),
         mode,
         read_only: mode & 0o222 == 0,
+        owner: None,
     }
 }
 

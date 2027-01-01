@@ -270,7 +270,8 @@ impl Editor {
             | PromptPurpose::TreeDelete { .. }
             | PromptPurpose::Trust { .. }
             | PromptPurpose::LspMessage { .. }
-            | PromptPurpose::Agent(_) => {}
+            | PromptPurpose::Agent(_)
+            | PromptPurpose::Devcontainer => {}
         }
     }
 

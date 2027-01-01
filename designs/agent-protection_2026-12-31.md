@@ -2,8 +2,9 @@
 
 - **Status:** phases P1–P4 and P6 of the
   [plan](../plans/agent-protection_2026-12-31.md) are built. P5, which offers a local
-  project's devcontainer, waits for phases P2 and P3 of the
-  [devcontainer-detection plan](../plans/feature-devcontainer-detection_2026-12-26.md).
+  project's devcontainer, is not; phases P2 and P3 of the
+  [devcontainer-detection plan](../plans/feature-devcontainer-detection_2026-12-26.md), which
+  it builds on, are.
 - **What this part is:** the settled design, including the corrections made after the code
   review of 2026-12-31. The plan holds the reasoning, the test plan, and the traceability. The
   design review of the plan's first draft follows this part, as it was written.

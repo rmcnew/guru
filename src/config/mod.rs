@@ -44,7 +44,7 @@ use crate::files::{DEFAULT_HASH_LIMIT, DEFAULT_MAX_FILE_SIZE, MIB};
 use crate::persist::DEFAULT_SYNC_MS;
 
 /// The largest configuration file guru reads.
-const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
 /// The largest theme file guru reads.
 const MAX_THEME_BYTES: usize = 1024 * 1024;
@@ -175,6 +175,8 @@ pub struct RemoteConfig {
     pub engine: String,
     /// The Dev Containers CLI (`[container] devcontainer`).
     pub devcontainer: String,
+    /// When guru offers to start the working directory's devcontainer (`[container] detect`).
+    pub detect: crate::core::devcontainer::DetectMode,
 }
 
 impl Default for RemoteConfig {
@@ -184,6 +186,7 @@ impl Default for RemoteConfig {
             poll_interval: crate::core::editor::DEFAULT_REMOTE_POLL,
             engine: "podman".to_owned(),
             devcontainer: "devcontainer".to_owned(),
+            detect: crate::core::devcontainer::DetectMode::default(),
         }
     }
 }
@@ -477,6 +480,8 @@ struct RemoteOnly {
 struct ContainerSection {
     engine: Option<Spanned<String>>,
     devcontainer: Option<Spanned<String>>,
+    /// Any value, so that one of the wrong type is reported under its own key.
+    detect: Option<Spanned<toml::Value>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1015,6 +1020,19 @@ fn parse_container(
             return;
         }
     };
+    if let Some(value) = section.detect {
+        use crate::core::devcontainer::DetectMode;
+        match value.get_ref().as_str() {
+            Some("auto") => remote.detect = DetectMode::Auto,
+            Some("always") => remote.detect = DetectMode::Always,
+            Some("never") => remote.detect = DetectMode::Never,
+            _ => errors.push(invalid(
+                value.span(),
+                "container.detect".into(),
+                r#"must be "auto", "always", or "never""#.into(),
+            )),
+        }
+    }
     let entries = [
         (section.engine, "container.engine", &mut remote.engine),
         (
@@ -1315,6 +1333,36 @@ mod tests {
                 .is_some_and(|m| m.contains("files: unknown field `max_size`")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn container_detect_is_read_and_checked() {
+        use crate::core::devcontainer::DetectMode;
+        assert_eq!(Config::default().remote.detect, DetectMode::Auto);
+        for (value, mode) in [
+            ("auto", DetectMode::Auto),
+            ("always", DetectMode::Always),
+            ("never", DetectMode::Never),
+        ] {
+            let (config, errors) = parse(&format!("[container]\ndetect = \"{value}\"\n"), "c");
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(config.remote.detect, mode, "{value}");
+        }
+        // A bad value is reported with the file, line, and key path, and the default applies;
+        // the section's other keys still do.
+        for bad in [r#""sometimes""#, r#""Auto""#, "1", "true"] {
+            let (config, errors) = parse(
+                &format!("[container]\nengine = \"docker\"\ndetect = {bad}\n"),
+                "c",
+            );
+            assert_eq!(config.remote.detect, DetectMode::Auto, "{bad}");
+            assert_eq!(config.remote.engine, "docker", "{bad}");
+            assert_eq!(
+                messages(&errors),
+                [r#"c:3:10: container.detect: must be "auto", "always", or "never""#],
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -1735,6 +1783,34 @@ colour = true
             .map(|s| s.name.as_str())
             .collect();
         assert_eq!(names, ["mine"]);
+    }
+
+    #[tokio::test]
+    async fn container_detect_in_a_project_file_is_reported_and_ignored() {
+        // Plan feature-devcontainer-detection §4.6: `[container]` is the user's alone (G21).
+        let mem = MemoryEnv::new();
+        let path = EnvPath::new("/home/u/c.toml").expect("absolute path");
+        mem.add_file(&path, b"[container]\ndetect = \"always\"\n".to_vec());
+        let env = EnvHandle::new(Arc::new(mem));
+        let project = crate::core::trust::ProjectConfigFile {
+            root: EnvPath::new("/p").expect("absolute path"),
+            path: EnvPath::new("/p/.guru/config.toml").expect("absolute path"),
+            text: "[container]\ndetect = \"never\"\n".to_string(),
+            hash: String::new(),
+            commands: Vec::new(),
+        };
+        let (config, errors) = load_with_project(&env, &path, Some(&project)).await;
+        assert_eq!(
+            config.remote.detect,
+            crate::core::devcontainer::DetectMode::Always
+        );
+        let messages = messages(&errors);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages[0].starts_with("/p/.guru/config.toml:1:")
+                && messages[0].contains("cannot set"),
+            "{messages:?}"
+        );
     }
 
     #[tokio::test]

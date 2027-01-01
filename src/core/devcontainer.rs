@@ -487,7 +487,7 @@ fn has_parent_component(path: &EnvPath) -> bool {
 }
 
 /// Whether `path` is `root` or below it, with no `..` component that could lead out of it.
-fn within(root: &EnvPath, path: &EnvPath) -> bool {
+pub(crate) fn within(root: &EnvPath, path: &EnvPath) -> bool {
     covers(root, path) && !has_parent_component(path)
 }
 

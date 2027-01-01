@@ -1069,12 +1069,23 @@ impl Dispatcher {
                 None
             }
             Effect::FindProjectConfig { dir } => {
-                if self
+                // An answer always comes, so that the core does not wait for it for ever.
+                if let Err(error) = self.files.try_send(FileRequest::FindProjectConfig { dir }) {
+                    tracing::warn!(%error, "could not queue looking for the project configuration");
+                    feedback.push(Event::Service(ServiceMessage::ProjectConfigFound(None)));
+                }
+                None
+            }
+            Effect::FindDevcontainer { dir } => {
+                if let Err(error) = self
                     .files
-                    .try_send(FileRequest::FindProjectConfig { dir })
-                    .is_err()
+                    .try_send(FileRequest::FindDevcontainer { dir: dir.clone() })
                 {
-                    tracing::warn!("could not queue looking for the project configuration");
+                    tracing::warn!(%error, "could not queue looking for a devcontainer configuration");
+                    feedback.push(Event::Service(ServiceMessage::DevcontainerFound {
+                        dir,
+                        result: Err("the file service is busy".to_string()),
+                    }));
                 }
                 None
             }
@@ -1436,6 +1447,43 @@ mod tests {
             failure(&feedback),
             Some((BufferId::default(), LoadFailureKind::Other))
         );
+    }
+
+    #[tokio::test]
+    async fn a_full_file_service_queue_still_answers() {
+        // Plan feature-devcontainer-detection §5.9: the project configuration and the
+        // devcontainer are looked for at startup, and the core waits for both answers.
+        let (tx, _rx) = mpsc::channel(1);
+        let mut dispatcher = Dispatcher::new(tx);
+        let mut feedback = Vec::new();
+        let _ = dispatcher.dispatch(load_effect(), &mut feedback);
+        assert!(feedback.is_empty());
+        let dir = EnvPath::new("/home/me/app").expect("absolute path");
+        let _ = dispatcher.dispatch(
+            Effect::FindProjectConfig { dir: dir.clone() },
+            &mut feedback,
+        );
+        assert!(
+            matches!(
+                feedback.as_slice(),
+                [Event::Service(ServiceMessage::ProjectConfigFound(None))]
+            ),
+            "{feedback:?}"
+        );
+        feedback.clear();
+        let _ = dispatcher.dispatch(Effect::FindDevcontainer { dir: dir.clone() }, &mut feedback);
+        match feedback.as_slice() {
+            [
+                Event::Service(ServiceMessage::DevcontainerFound {
+                    dir: answered,
+                    result,
+                }),
+            ] => {
+                assert_eq!(answered, &dir);
+                assert_eq!(result, &Err("the file service is busy".to_string()));
+            }
+            other => panic!("unexpected feedback: {other:?}"),
+        }
     }
 
     #[tokio::test]
