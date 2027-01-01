@@ -131,9 +131,33 @@ that name. Without either: "E185: Cannot find color scheme '{name}'". A theme fi
 error is reported with its line and column, and the theme stays as it was. `<Tab>` completes
 `{name}` from the built-in themes and the theme files.
 
-guru has three built-in themes: `dark`, `light`, and `ansi`, which uses only the 16 colors of
-the terminal's own palette, so that it follows the terminal's colors. `dark` is the default on
-terminals with 256 colors or more, `ansi` on the others.
+guru's own themes are `dark`, `light`, and `ansi`, which uses only the 16 colors of the
+terminal's own palette, so that it follows the terminal's colors. `dark` is the default on
+terminals with 256 colors or more, `ansi` on the others. The color schemes that come with Vim
+are built in as well ([vim-themes](#)).
+
+### Vim's color schemes {#vim-themes}
+
+The color schemes that come with Vim 9.1 are built-in themes of the same names: `blue`,
+`catppuccin`, `darkblue`, `delek`, `desert`, `elflord`, `evening`, `habamax`, `industry`,
+`koehler`, `lunaperche`, `morning`, `murphy`, `pablo`, `peachpuff`, `quiet`, `retrobox`, `ron`,
+`shine`, `slate`, `sorbet`, `torte`, `unokai`, `wildcharm`, `zaibatsu`, and `zellner`. Vim's
+`default` scheme is `vim`, as in Neovim, because it is not guru's default theme.
+
+A scheme with a light and a dark version, which Vim chooses by its `'background'` option, is
+two themes: `{name}` is the dark version and `{name}-light` the light one. These are
+`catppuccin`, `lunaperche`, `quiet`, `retrobox`, `wildcharm`, and `vim`.
+
+Each theme has the colors and attributes that the scheme gives Vim's GUI (`guifg`, `guibg`,
+and `gui`), so that it looks as it does in GVim, with its colors changed to the nearest ones
+on terminals with fewer ([color-depth](#)). `vim` and `vim-light` leave the text's own colors
+to the terminal, as Vim's default scheme does. A group that Vim does not have, such as those
+of diagnostics and Git, takes the style of the group guru links it to
+([highlight-groups](#)), except `Whitespace`, which takes that of `SpecialKey`, as Vim draws
+the spaces and tabs of ['listchars'](#) with `SpecialKey`.
+
+These themes are translations of Vim's files, and are distributed under the Vim license, as
+the schemes are.
 
 ### Color depth {#color-depth} {#COLORTERM}
 

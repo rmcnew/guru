@@ -1393,6 +1393,11 @@ at most once per frame interval.
   palette. Color depth is detected (true color via `COLORTERM`, 256 colors when `TERM` says
   so, otherwise 16) and theme colors are downsampled; `dark` is the default with 256 colors or
   more, `ansi` otherwise.
+- The color schemes that come with Vim are built-in themes too (`runtime/themes/vim/`), made
+  by a script that has Vim load each scheme and writes each group's link or its GUI colors and
+  attributes, so that a theme looks as the scheme does in GVim. A scheme with a light and a dark
+  version is two themes, `{name}` (dark) and `{name}-light`, and Vim's `default` is `vim`, as in
+  Neovim. They are under the Vim license, which is compatible with the GPL and so with guru's.
 - A theme file has a `[palette]` of named colors and a `[groups]` table of styles. Theme files
   in `themes/` beside the user configuration take precedence over built-in themes of the same
   name.
@@ -2803,3 +2808,4 @@ max_file_size_mib = 4096   # default: 1024
 | 2026-12-25 | M9 implementation. Resolved Q5 (versioned JSON) and Q6 (`undofile` on); recorded the undo file format, when undo files are written and read, their validation, and wall-clock undo times ([§5.4](#54-undo-tree)); the registers, marks, and lists in the state file, with their limits, times, and restoring ([§18](#18-persistent-state)). The M9.5 review of the security model is `designs/completed/security_review_2026-12-25.md`. |
 | 2026-12-25 | Renamed the project from `vied` to `guru`: the crate and its binary, the configuration, state, cache, and runtime directories (`$XDG_CONFIG_HOME/guru` and the others), a project's `.guru/` directory, the environment variables (`GURU_LOG`, `GURU_ASKPASS_SOCKET`, `GURU_ASKPASS_TOKEN`), and the undo files' magic number (`GURUUNDO`). Nothing was released under the old name, so nothing reads the old directories. |
 | 2026-12-27 | Revised D6 and NFR-8: guru supports Linux only (x86-64 and aarch64), and macOS is dropped; remote hosts can still be any POSIX system. The crate stops a build for another system with `compile_error!`; CI runs on Ubuntu only, and the release workflow builds the two Linux targets. Container bind mounts are always verified (no fallback for engines in a virtual machine, [§10.4](#104-devcontainer-environment)), the clipboard uses `arboard`'s X11 and Wayland selections ([§6.5](#65-registers-and-clipboard)), and the SSH control socket limit follows Linux's 108-byte socket paths ([§10.3](#103-ssh-environment)). |
+| 2027-01-01 | Vim's color schemes as built-in themes ([§8.4](#84-themes)): made from Vim's files by a script that has Vim load each scheme, with the schemes' GUI colors and attributes, a scheme's light version as `{name}-light`, and Vim's `default` as `vim`; distributed under the Vim license, with its text and each scheme's header. |

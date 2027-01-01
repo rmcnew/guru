@@ -12,11 +12,12 @@ mappings, windows, tab pages, buffers, and shell commands and filters (`:!`, `:r
 with command-line history (kept between sessions) and completion, and a `:help` that
 documents all of them. It saves files safely, notices when another program changes them, and
 journals every edit for crash recovery. It highlights twenty languages with tree-sitter, in
-dark, light, or 16-color themes, has a configurable status line, line numbers, a sign column,
-and the mouse, and adds a file tree (`:Tree`, `<Leader>e`) and a fuzzy finder for files,
-buffers, recent files, text, commands, and help (`:Pick`, `<Leader>f`). It has Vim's quickfix
-and location lists, filled by `:grep` and `:make`, which run in the background while you edit
-and read compiler output with regex error formats (`:Job` lists and stops them). It is a
+dark, light, or 16-color themes or in the color schemes that come with Vim (`:colorscheme
+desert`), has a configurable status line, line numbers, a sign column, and the mouse, and adds
+a file tree (`:Tree`, `<Leader>e`) and a fuzzy finder for files, buffers, recent files, text,
+commands, and help (`:Pick`, `<Leader>f`). It has Vim's quickfix and location lists, filled
+by `:grep` and `:make`, which run in the background while you edit and read compiler output
+with regex error formats (`:Job` lists and stops them). It is a
 Language Server Protocol client: in a project you trust (`:Trust`), the servers of a file's
 language (rust-analyzer, clangd, gopls, and others) report diagnostics and give hover
 information, go-to definition, references, symbols, completion, rename, code actions, and
@@ -153,8 +154,10 @@ than four times `[files] max_file_size_mib` is reported instead of read.
   hash of the file's name, and are used only if the file's contents hash to what was written;
   files on the persistence skip list get none. There is no `undodir`, `:wundo`, or `:rundo`.
 - Highlighting comes from tree-sitter grammars and themes in TOML files, not from Vim syntax
-  files and color schemes; there is no `:syntax` or `:highlight`. The status line is chosen
-  from a fixed set of components in the configuration, not with `statusline`.
+  files and color schemes; there is no `:syntax` or `:highlight`. Vim's own color schemes are
+  built in as themes, made from Vim's files; a scheme's light version is `{name}-light`, and
+  Vim's `default` scheme is `vim`. The status line is chosen from a fixed set of components in
+  the configuration, not with `statusline`.
 - Long messages and listings open a view at the bottom of the screen that scrolls both ways,
   instead of the hit-enter and more prompts.
 - `:grep` and `:make` run in the background and show their output in the quickfix window as it
@@ -183,4 +186,7 @@ checks every change must pass. The design is in [designs/](designs/).
 
 ## License
 
-GNU Affero General Public License v3.0; see [LICENSE](LICENSE).
+GNU Affero General Public License v3.0; see [LICENSE](LICENSE). The themes in
+[runtime/themes/vim/](runtime/themes/vim/), made from Vim's color schemes, are distributed
+under the Vim license, as the schemes are; see
+[runtime/themes/vim/README.md](runtime/themes/vim/README.md).

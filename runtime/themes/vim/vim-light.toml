@@ -1,0 +1,87 @@
+# Vim's `default` color scheme, light version, as a guru theme: `:colorscheme vim-light`.
+# Made from colors/default.vim of Vim 9.1.2141 by generate.vim in this directory;
+# run it again rather than editing this file. Distributed under the Vim license,
+# in LICENSE in this directory. See `:help vim-themes`. The scheme's header:
+#
+# Vim color file
+# Maintainer:	The Vim Project <https://github.com/vim/vim>
+# Last Change:	2023 Aug 10
+# Former Maintainer:	Bram Moolenaar <Bram@vim.org>
+
+[groups]
+# Screen elements.
+Normal = {}
+NonText = { fg = "#0000ff", bold = true }
+EndOfBuffer = { link = "NonText" }
+SpecialKey = { fg = "#0000ff" }
+Whitespace = { link = "SpecialKey" }
+LineNr = { fg = "#a52a2a" }
+CursorLineNr = { fg = "#a52a2a", bold = true }
+CursorLine = { bg = "#e5e5e5" }
+SignColumn = { fg = "#00008b", bg = "#bebebe" }
+StatusLine = { bold = true, reverse = true }
+StatusLineNC = { reverse = true }
+VertSplit = { reverse = true }
+TabLine = { bg = "#d3d3d3", underline = true }
+TabLineSel = { bold = true }
+TabLineFill = { reverse = true }
+Title = { fg = "#ff00ff", bold = true }
+ErrorMsg = { fg = "#ffffff", bg = "#ff0000" }
+WarningMsg = { fg = "#ff0000" }
+MoreMsg = { fg = "#2e8b57", bold = true }
+ModeMsg = { bold = true }
+Question = { fg = "#2e8b57", bold = true }
+Visual = { fg = "#000000", bg = "#d3d3d3" }
+Search = { bg = "#ffff00" }
+IncSearch = { reverse = true }
+MatchParen = { bg = "#00ffff" }
+Pmenu = { bg = "#ff8bff" }
+PmenuSel = { bg = "#bebebe" }
+PmenuMatch = { link = "Pmenu" }
+PmenuMatchSel = { link = "PmenuSel" }
+Directory = { fg = "#0000ff" }
+DiffAdd = { bg = "#add8e6" }
+DiffChange = { bg = "#ff8bff" }
+DiffDelete = { fg = "#0000ff", bg = "#e0ffff", bold = true }
+DiffText = { bg = "#ff0000", bold = true }
+Folded = { fg = "#00008b", bg = "#d3d3d3" }
+
+# Syntax.
+Comment = { fg = "#0000ff" }
+Constant = { fg = "#ff00ff" }
+String = { link = "Constant" }
+Character = { link = "Constant" }
+Number = { link = "Constant" }
+Boolean = { link = "Constant" }
+Float = { link = "Number" }
+Identifier = { fg = "#008b8b" }
+Function = { link = "Identifier" }
+Statement = { fg = "#a52a2a", bold = true }
+Conditional = { link = "Statement" }
+Repeat = { link = "Statement" }
+Label = { link = "Statement" }
+Operator = { link = "Statement" }
+Keyword = { link = "Statement" }
+Exception = { link = "Statement" }
+PreProc = { fg = "#6a0dad" }
+Include = { link = "PreProc" }
+Define = { link = "PreProc" }
+Macro = { link = "PreProc" }
+PreCondit = { link = "PreProc" }
+Type = { fg = "#2e8b57", bold = true }
+StorageClass = { link = "Type" }
+Structure = { link = "Type" }
+Typedef = { link = "Type" }
+Special = { fg = "#6a5acd" }
+SpecialChar = { link = "Special" }
+Tag = { link = "Special" }
+Delimiter = { link = "Special" }
+SpecialComment = { link = "Special" }
+Debug = { link = "Special" }
+Underlined = { fg = "#6a5acd", underline = true }
+Ignore = { fg = "#ffffff" }
+Error = { fg = "#ffffff", bg = "#ff0000" }
+Todo = { fg = "#0000ff", bg = "#ffff00" }
+Added = { fg = "#2e8b57" }
+Changed = { fg = "#1e90ff" }
+Removed = { fg = "#ff0000" }

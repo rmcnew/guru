@@ -1,0 +1,89 @@
+# Vim's `wildcharm` color scheme, light version, as a guru theme: `:colorscheme wildcharm-light`.
+# Made from colors/wildcharm.vim of Vim 9.1.2141 by generate.vim in this directory;
+# run it again rather than editing this file. Distributed under the Vim license,
+# in LICENSE in this directory. See `:help vim-themes`. The scheme's header:
+#
+# Name:         Wild Charm
+# Description:  Vibrant and playful, at least one popular AI thinks it is.
+# Author:       Maxim Kim <habamax@gmail.com>
+# URL:          https://github.com/vim/colorschemes
+# License:      Same as Vim
+# Last Change:  2025 Oct 22
+
+[groups]
+# Screen elements.
+Normal = { fg = "#000000", bg = "#ffffff" }
+NonText = { fg = "#a8a8a8" }
+EndOfBuffer = { fg = "#a8a8a8" }
+SpecialKey = { fg = "#a8a8a8" }
+Whitespace = { link = "SpecialKey" }
+LineNr = { fg = "#a8a8a8" }
+CursorLineNr = { fg = "#000000", bold = true }
+CursorLine = { bg = "#eeeeee" }
+SignColumn = {}
+StatusLine = { fg = "#ffffff", bg = "#5f5f5f", bold = true }
+StatusLineNC = { fg = "#000000", bg = "#d0d0d0" }
+VertSplit = { fg = "#d0d0d0", bg = "#d0d0d0" }
+TabLine = { fg = "#000000", bg = "#d0d0d0" }
+TabLineSel = { fg = "#5f5f5f", bg = "#ffffff", bold = true, reverse = true }
+TabLineFill = { fg = "#d0d0d0", bg = "#d0d0d0" }
+Title = { bold = true }
+ErrorMsg = { fg = "#d70000", bg = "#ffffff", reverse = true }
+WarningMsg = { fg = "#af5f00" }
+MoreMsg = { fg = "#008700" }
+ModeMsg = { bold = true }
+Question = { fg = "#870087" }
+Visual = { bg = "#bfdfff" }
+Search = { bg = "#e7f3e7" }
+IncSearch = { bg = "#fff0cf" }
+MatchParen = { fg = "#ff00af", bold = true }
+Pmenu = { bg = "#e4e4e4" }
+PmenuSel = { bg = "#d0d0d0" }
+PmenuMatch = { fg = "#870087", bg = "#e4e4e4" }
+PmenuMatchSel = { fg = "#870087", bg = "#d0d0d0" }
+Directory = { fg = "#005faf", bold = true }
+DiffAdd = { bg = "#dafada" }
+DiffChange = { bg = "#e3e3e3" }
+DiffDelete = { fg = "#808080", bg = "#ffd7d7" }
+DiffText = { bg = "#bfe7e7" }
+Folded = { fg = "#808080", bg = "#e4e4e4" }
+
+# Syntax.
+Comment = { fg = "#8a8a8a" }
+Constant = { fg = "#af0000" }
+String = { fg = "#008700" }
+Character = { link = "Constant" }
+Number = { link = "Constant" }
+Boolean = { link = "Constant" }
+Float = { link = "Number" }
+Identifier = { fg = "#870087" }
+Function = { link = "Identifier" }
+Statement = { fg = "#005faf" }
+Conditional = { link = "Statement" }
+Repeat = { link = "Statement" }
+Label = { link = "Statement" }
+Operator = { link = "Statement" }
+Keyword = { link = "Statement" }
+Exception = { link = "Statement" }
+PreProc = { fg = "#008787" }
+Include = { link = "PreProc" }
+Define = { link = "PreProc" }
+Macro = { link = "PreProc" }
+PreCondit = { link = "PreProc" }
+Type = { fg = "#af5f00" }
+StorageClass = { link = "Type" }
+Structure = { link = "Type" }
+Typedef = { link = "Type" }
+Special = { fg = "#5f00d7" }
+SpecialChar = { link = "Special" }
+Tag = { link = "Special" }
+Delimiter = { link = "Special" }
+SpecialComment = { link = "Special" }
+Debug = { link = "Special" }
+Underlined = { underline = true }
+Ignore = {}
+Error = { fg = "#af0000", bg = "#ffffff", reverse = true }
+Todo = { bold = true }
+Added = { fg = "#5faf5f" }
+Changed = { fg = "#0087d7" }
+Removed = { fg = "#d70000" }

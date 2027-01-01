@@ -1,0 +1,88 @@
+# Vim's `retrobox` color scheme, light version, as a guru theme: `:colorscheme retrobox-light`.
+# Made from colors/retrobox.vim of Vim 9.1.2141 by generate.vim in this directory;
+# run it again rather than editing this file. Distributed under the Vim license,
+# in LICENSE in this directory. See `:help vim-themes`. The scheme's header:
+#
+# Name:         Retro Box
+# Description:  Retro groove color scheme similar to gruvbox originally designed by morhetz <morhetz@gmail.com>
+# Author:       Maxim Kim <habamax@gmail.com>, ported from gruvbox8 of Lifepillar <lifepillar@lifepillar.me>
+# URL:          https://www.github.com/vim/colorschemes
+# Last Change:  2025 Oct 22
+
+[groups]
+# Screen elements.
+Normal = { fg = "#3c3836", bg = "#fbf1c7" }
+NonText = { fg = "#e5d4b1" }
+EndOfBuffer = { fg = "#e5d4b1" }
+SpecialKey = { fg = "#928374" }
+Whitespace = { link = "SpecialKey" }
+LineNr = { fg = "#a89984" }
+CursorLineNr = { fg = "#b57614", bg = "#fbf1c7", bold = true }
+CursorLine = { bg = "#e5d4b1" }
+SignColumn = { fg = "#3c3836", bg = "#fbf1c7" }
+StatusLine = { fg = "#bdae93", bg = "#3c3836", bold = true, reverse = true }
+StatusLineNC = { fg = "#ebdbb2", bg = "#3c3836", reverse = true }
+VertSplit = { fg = "#bdae93", bg = "#fbf1c7" }
+TabLine = { fg = "#665c54", bg = "#ebdbb2" }
+TabLineSel = { fg = "#282828", bg = "#fbf1c7", bold = true }
+TabLineFill = { fg = "#3c3836", bg = "#ebdbb2" }
+Title = { fg = "#79740e", bold = true }
+ErrorMsg = { fg = "#fbf1c7", bg = "#9d0006", bold = true }
+WarningMsg = { fg = "#9d0006", bold = true }
+MoreMsg = { fg = "#3c3836", bold = true }
+ModeMsg = { fg = "#3c3836", bold = true }
+Question = { fg = "#ff5f00", bold = true }
+Visual = { bg = "#b0d0d0" }
+Search = { bg = "#dbebb2" }
+IncSearch = { bg = "#f7c7a7" }
+MatchParen = { bg = "#e5d4b1", bold = true, underline = true }
+Pmenu = { bg = "#e5d4b1" }
+PmenuSel = { bg = "#bdae93" }
+PmenuMatch = { fg = "#8f3f71", bg = "#e5d4b1" }
+PmenuMatchSel = { fg = "#8f3f71", bg = "#bdae93" }
+Directory = { fg = "#79740e", bold = true }
+DiffAdd = { bg = "#d7d7a7" }
+DiffChange = { bg = "#e7d7a7" }
+DiffDelete = { fg = "#7c6f64", bg = "#e7b7a7" }
+DiffText = { bg = "#a7d7a7" }
+Folded = { fg = "#928374", bg = "#ffffd7" }
+
+# Syntax.
+Comment = { fg = "#928374" }
+Constant = { fg = "#8f3f71" }
+String = { fg = "#79740e" }
+Character = { fg = "#8f3f71" }
+Number = { fg = "#8f3f71" }
+Boolean = { fg = "#8f3f71" }
+Float = { fg = "#8f3f71" }
+Identifier = { fg = "#076678" }
+Function = { fg = "#79740e", bold = true }
+Statement = { fg = "#9d0006" }
+Conditional = { fg = "#9d0006" }
+Repeat = { fg = "#9d0006" }
+Label = { fg = "#9d0006" }
+Operator = { fg = "#427b58" }
+Keyword = { fg = "#9d0006" }
+Exception = { fg = "#9d0006" }
+PreProc = { fg = "#427b58" }
+Include = { fg = "#427b58" }
+Define = { fg = "#427b58" }
+Macro = { fg = "#427b58" }
+PreCondit = { fg = "#427b58" }
+Type = { fg = "#b57614" }
+StorageClass = { fg = "#ff5f00" }
+Structure = { fg = "#427b58" }
+Typedef = { fg = "#b57614" }
+Special = { fg = "#ff5f00" }
+SpecialChar = { fg = "#9d0006" }
+Tag = { link = "Special" }
+Delimiter = { fg = "#ff5f00" }
+SpecialComment = { fg = "#9d0006" }
+Debug = { fg = "#9d0006" }
+Underlined = { fg = "#076678", underline = true }
+Ignore = { fg = "#3c3836" }
+Error = { fg = "#9d0006", bg = "#fbf1c7", bold = true, reverse = true }
+Todo = { fg = "#3c3836", bg = "#fbf1c7", bold = true }
+Added = { fg = "#2e8b57" }
+Changed = { fg = "#1e90ff" }
+Removed = { fg = "#ff0000" }

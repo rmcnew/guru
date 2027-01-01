@@ -1,0 +1,90 @@
+# Vim's `quiet` color scheme, light version, as a guru theme: `:colorscheme quiet-light`.
+# Made from colors/quiet.vim of Vim 9.1.2141 by generate.vim in this directory;
+# run it again rather than editing this file. Distributed under the Vim license,
+# in LICENSE in this directory. See `:help vim-themes`. The scheme's header:
+#
+# Name:         quiet
+# Description:  A mostly monochrome colorscheme, with a few niceties.
+# Author:       Maxence Weynans <neutaaaaan@gmail.com>
+# Maintainer:   Maxence Weynans <neutaaaaan@gmail.com>
+# URL:          https://github.com/vim/colorschemes
+# License:      Vim License (see `:help license`)`
+# Last Change:  2025 Oct 08
+
+[groups]
+# Screen elements.
+Normal = { fg = "#000000", bg = "#d7d7d7" }
+NonText = { fg = "#626262" }
+EndOfBuffer = { fg = "#626262" }
+SpecialKey = { fg = "#626262", bold = true }
+Whitespace = { link = "SpecialKey" }
+LineNr = { fg = "#a8a8a8" }
+CursorLineNr = { fg = "#000000", bg = "#eeeeee" }
+CursorLine = { bg = "#eeeeee" }
+SignColumn = { fg = "#000000" }
+StatusLine = { fg = "#eeeeee", bg = "#000000", bold = true }
+StatusLineNC = { fg = "#000000", bg = "#a8a8a8" }
+VertSplit = { fg = "#626262", bg = "#d7d7d7" }
+TabLine = { fg = "#000000", bg = "#a8a8a8" }
+TabLineSel = { fg = "#eeeeee", bg = "#000000", bold = true }
+TabLineFill = { fg = "#000000", bg = "#d7d7d7" }
+Title = {}
+ErrorMsg = { fg = "#000000", bg = "#d7d7d7", reverse = true }
+WarningMsg = { fg = "#000000" }
+MoreMsg = { fg = "#000000" }
+ModeMsg = { fg = "#000000", bold = true }
+Question = { fg = "#000000" }
+Visual = { fg = "#ffaf00", bg = "#000000", reverse = true }
+Search = { fg = "#00afff", bg = "#000000", reverse = true }
+IncSearch = { fg = "#ffaf00", bg = "#000000", reverse = true }
+MatchParen = { fg = "#ff00af", bg = "#d7d7d7", bold = true }
+Pmenu = { fg = "#000000", bg = "#a8a8a8" }
+PmenuSel = { fg = "#d7d7d7", bg = "#000000" }
+PmenuMatch = { fg = "#d70000", bg = "#a8a8a8" }
+PmenuMatchSel = { fg = "#d70000", bg = "#000000", bold = true }
+Directory = { fg = "#000000" }
+DiffAdd = { fg = "#87d787", bg = "#000000", reverse = true }
+DiffChange = { fg = "#afafd7", bg = "#000000", reverse = true }
+DiffDelete = { fg = "#d78787", bg = "#000000", reverse = true }
+DiffText = { fg = "#d787d7", bg = "#000000", reverse = true }
+Folded = { fg = "#626262", bg = "#d7d7d7" }
+
+# Syntax.
+Comment = { fg = "#000000", bold = true }
+Constant = { fg = "#000000" }
+String = { link = "Constant" }
+Character = { link = "Constant" }
+Number = { link = "Constant" }
+Boolean = { link = "Constant" }
+Float = { link = "Constant" }
+Identifier = { fg = "#000000" }
+Function = { link = "Identifier" }
+Statement = { fg = "#000000" }
+Conditional = { link = "Statement" }
+Repeat = { link = "Statement" }
+Label = { link = "Statement" }
+Operator = { link = "Statement" }
+Keyword = { link = "Statement" }
+Exception = { link = "Statement" }
+PreProc = { fg = "#000000" }
+Include = { link = "PreProc" }
+Define = { link = "PreProc" }
+Macro = { link = "PreProc" }
+PreCondit = { link = "PreProc" }
+Type = { fg = "#000000" }
+StorageClass = { link = "Type" }
+Structure = { link = "Type" }
+Typedef = { link = "Type" }
+Special = { fg = "#000000" }
+SpecialChar = { link = "Special" }
+Tag = { link = "Special" }
+Delimiter = { link = "Special" }
+SpecialComment = { link = "Special" }
+Debug = { link = "Special" }
+Underlined = { fg = "#000000", underline = true }
+Ignore = { fg = "#000000" }
+Error = { fg = "#ff005f", bg = "#000000", bold = true, reverse = true }
+Todo = { fg = "#00ffaf", bg = "#000000", bold = true, reverse = true }
+Added = { link = "Normal" }
+Changed = { link = "Normal" }
+Removed = { link = "Normal" }

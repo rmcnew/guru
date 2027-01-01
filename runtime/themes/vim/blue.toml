@@ -1,0 +1,90 @@
+# Vim's `blue` color scheme as a guru theme: `:colorscheme blue`.
+# Made from colors/blue.vim of Vim 9.1.2141 by generate.vim in this directory;
+# run it again rather than editing this file. Distributed under the Vim license,
+# in LICENSE in this directory. See `:help vim-themes`. The scheme's header:
+#
+# Name:         blue
+# Description:  Colorscheme with a blue background
+# Author:       Original author Steven Vertigan <steven@vertigan.wattle.id.au>
+# Maintainer:   Original maintainer Steven Vertigan <steven@vertigan.wattle.id.au>
+# URL:          https://github.com/vim/colorschemes
+# License:      Same as Vim
+# Last Change:  2025 Oct 14
+
+[groups]
+# Screen elements.
+Normal = { fg = "#ffd700", bg = "#000087" }
+NonText = { fg = "#d787d7" }
+EndOfBuffer = { fg = "#ffd700", bg = "#000087" }
+SpecialKey = { fg = "#5fffff" }
+Whitespace = { link = "SpecialKey" }
+LineNr = { fg = "#5fffff" }
+CursorLineNr = { link = "CursorLine" }
+CursorLine = { bg = "#005faf" }
+SignColumn = { fg = "#008787" }
+StatusLine = { fg = "#000087", bg = "#5fffff" }
+StatusLineNC = { fg = "#000087", bg = "#008787" }
+VertSplit = { fg = "#008787" }
+TabLine = { link = "StatusLineNC" }
+TabLineSel = { link = "StatusLine" }
+TabLineFill = { link = "StatusLineNC" }
+Title = { fg = "#d787d7" }
+ErrorMsg = { fg = "#ffffff", bg = "#d70000" }
+WarningMsg = { fg = "#d787d7" }
+MoreMsg = { fg = "#5fffff" }
+ModeMsg = { fg = "#000087", bg = "#00ff00" }
+Question = { fg = "#00ff00" }
+Visual = { fg = "#ffffff", bg = "#008787" }
+Search = { fg = "#ffd700", bg = "#000000", reverse = true }
+IncSearch = { fg = "#d787d7", bg = "#000000", reverse = true }
+MatchParen = { reverse = true }
+Pmenu = { fg = "#ffffff", bg = "#008787" }
+PmenuSel = { fg = "#008787", bg = "#ffffff" }
+PmenuMatch = { fg = "#ffd700", bg = "#008787" }
+PmenuMatchSel = { fg = "#ff7f50", bg = "#ffffff" }
+Directory = { fg = "#5fffff" }
+DiffAdd = { fg = "#ffffff", bg = "#5f875f" }
+DiffChange = { fg = "#ffffff", bg = "#5f87af" }
+DiffDelete = { fg = "#ffffff", bg = "#af5faf" }
+DiffText = { fg = "#000000", bg = "#c6c6c6" }
+Folded = { fg = "#000087", bg = "#878700" }
+
+# Syntax.
+Comment = { fg = "#878787", bold = true }
+Constant = { fg = "#5fffff" }
+String = { link = "Constant" }
+Character = { link = "Constant" }
+Number = { link = "Constant" }
+Boolean = { link = "Constant" }
+Float = { link = "Constant" }
+Identifier = { fg = "#bcbcbc" }
+Function = { link = "Identifier" }
+Statement = { fg = "#ffffff" }
+Conditional = { link = "Statement" }
+Repeat = { link = "Statement" }
+Label = { fg = "#ffd700" }
+Operator = { link = "Type" }
+Keyword = { link = "Statement" }
+Exception = { link = "Statement" }
+PreProc = { fg = "#00ff00" }
+Include = { link = "PreProc" }
+Define = { link = "PreProc" }
+Macro = { link = "PreProc" }
+PreCondit = { link = "PreProc" }
+Type = { fg = "#ffa500", bold = true }
+StorageClass = { link = "Type" }
+Structure = { link = "Type" }
+Typedef = { link = "Type" }
+Special = { fg = "#d787d7" }
+SpecialChar = { link = "Special" }
+Tag = { link = "Special" }
+Delimiter = { link = "Special" }
+SpecialComment = { link = "Special" }
+Debug = { link = "Special" }
+Underlined = { underline = true }
+Ignore = { fg = "#878787" }
+Error = { fg = "#ff7f50", bg = "#000087", reverse = true }
+Todo = { reverse = true }
+Added = { link = "String" }
+Changed = { fg = "#1e90ff" }
+Removed = { link = "WarningMsg" }

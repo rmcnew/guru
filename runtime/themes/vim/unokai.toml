@@ -1,0 +1,88 @@
+# Vim's `unokai` color scheme as a guru theme: `:colorscheme unokai`.
+# Made from colors/unokai.vim of Vim 9.1.2141 by generate.vim in this directory;
+# run it again rather than editing this file. Distributed under the Vim license,
+# in LICENSE in this directory. See `:help vim-themes`. The scheme's header:
+#
+# Name:         unokai
+# Description:  Color scheme similar to Monokai originally created by Wimer Hazenberg for TextMate
+# Author:       k-37 <60838818+k-37@users.noreply.github.com>
+# URL:          https://github.com/vim/colorschemes
+# Last Change:  2025 Oct 08
+
+[groups]
+# Screen elements.
+Normal = { fg = "#f8f8f2", bg = "#282923" }
+NonText = { fg = "#8a8a8a" }
+EndOfBuffer = { fg = "#8a8a8a" }
+SpecialKey = { fg = "#8a8a8a" }
+Whitespace = { link = "SpecialKey" }
+LineNr = { fg = "#8a8a8a" }
+CursorLineNr = { fg = "#dadada", bold = true }
+CursorLine = { bg = "#3a392f" }
+SignColumn = {}
+StatusLine = { fg = "#282923", bg = "#bababa" }
+StatusLineNC = { fg = "#282923", bg = "#74705d" }
+VertSplit = { fg = "#74705d", bg = "#74705d" }
+TabLine = { fg = "#282923", bg = "#74705d" }
+TabLineSel = { fg = "#282923", bg = "#bababa", bold = true }
+TabLineFill = { fg = "#282923", bg = "#74705d" }
+Title = { bold = true }
+ErrorMsg = { fg = "#f92672", bg = "#000000", reverse = true }
+WarningMsg = { fg = "#f92672" }
+MoreMsg = { fg = "#81af24" }
+ModeMsg = { bold = true }
+Question = { fg = "#e6db74" }
+Visual = { fg = "#a1efe4", bg = "#282923", reverse = true }
+Search = { fg = "#66d9ef", bg = "#282923", reverse = true }
+IncSearch = { fg = "#ffaf5f", bg = "#282923", reverse = true }
+MatchParen = { fg = "#fd971f", bold = true }
+Pmenu = { bg = "#585858" }
+PmenuSel = { bg = "#8a8a8a" }
+PmenuMatch = { fg = "#ffaf5f", bg = "#585858" }
+PmenuMatchSel = { fg = "#ffaf5f", bg = "#8a8a8a" }
+Directory = { fg = "#a1efe4", bold = true }
+DiffAdd = { fg = "#5faf5f", reverse = true }
+DiffChange = { fg = "#5f87af", reverse = true }
+DiffDelete = { fg = "#af5f5f", reverse = true }
+DiffText = { fg = "#af87af", reverse = true }
+Folded = { fg = "#bababa", bg = "#414141" }
+
+# Syntax.
+Comment = { fg = "#74705d" }
+Constant = { fg = "#ae81ff" }
+String = { fg = "#e6db74" }
+Character = { fg = "#a6e22e" }
+Number = { link = "Constant" }
+Boolean = { link = "Constant" }
+Float = { link = "Number" }
+Identifier = { fg = "#66d9ef" }
+Function = { fg = "#a6e22e" }
+Statement = { fg = "#f92672", bold = true }
+Conditional = { link = "Statement" }
+Repeat = { link = "Statement" }
+Label = { link = "String" }
+Operator = { link = "PreProc" }
+Keyword = { link = "Statement" }
+Exception = { link = "Statement" }
+PreProc = { fg = "#f92672" }
+Include = { link = "PreProc" }
+Define = { link = "Identifier" }
+Macro = { link = "PreProc" }
+PreCondit = { link = "PreProc" }
+Type = { fg = "#fd971f", bold = true }
+StorageClass = { link = "PreProc" }
+Structure = { link = "PreProc" }
+Typedef = { link = "Type" }
+Special = { fg = "#80beb5" }
+SpecialChar = { link = "Special" }
+Tag = { link = "Special" }
+Delimiter = { link = "PreProc" }
+SpecialComment = { link = "Special" }
+Debug = { fg = "#80beb5" }
+Underlined = { fg = "#66d9ef", underline = true }
+Ignore = {}
+Error = { fg = "#f92672", bg = "#000000", reverse = true }
+Todo = { fg = "#dadada", bold = true }
+Added = { fg = "#5fd75f" }
+Changed = { fg = "#ffaf5f" }
+Removed = { fg = "#d75f5f" }

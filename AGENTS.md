@@ -156,7 +156,7 @@ Consequences for agents:
 | [`.cargo/audit.toml`](.cargo/audit.toml) | `cargo audit` configuration (ignores `RUSTSEC-2026-0543` for unused optional `chrono`, guarded in CI and `git-hooks/pre-commit`). |
 | [`clippy.toml`](clippy.toml) | Clippy configuration (allows `.unwrap()` / `.expect()` in tests while banning them in production code). |
 | [`src/`](src/) | The library ([`src/lib.rs`](src/lib.rs), one module per subsystem) and the thin binary ([`src/main.rs`](src/main.rs)). Rendering snapshots live in [`src/ui/snapshots/`](src/ui/snapshots/). |
-| [`runtime/`](runtime/) | Files built into the binary: the help pages in [`runtime/doc/`](runtime/doc/), Markdown with `{#tag}` targets, which `:help` shows, and the built-in themes in [`runtime/themes/`](runtime/themes/). |
+| [`runtime/`](runtime/) | Files built into the binary: the help pages in [`runtime/doc/`](runtime/doc/), Markdown with `{#tag}` targets, which `:help` shows, and the built-in themes in [`runtime/themes/`](runtime/themes/): guru's own, and in [`runtime/themes/vim/`](runtime/themes/vim/) those made from Vim's color schemes by the script there (`generate.vim`, run with Vim), under the Vim license, whose text is there too. |
 | [`tests/`](tests/) | Integration tests: layer rules, error-type coverage, environment conformance, release-mode contracts, the binary's command-line output, editing cases checked against Vim ([`tests/editing/`](tests/editing/)), the line diff checked against Vim's ([`tests/diff_vim.rs`](tests/diff_vim.rs), with fixtures in [`tests/diff/`](tests/diff/)), file-change scenarios, the remote feature matrix, end-to-end tests in a pseudo-terminal, the fuzz targets ([`tests/fuzz.rs`](tests/fuzz.rs)), and tests against real language servers and remote environments (an `sshd` the test starts, and Podman), ignored by default. |
 | [`proptest-regressions/`](proptest-regressions/) | Inputs that once failed a property test; `proptest` runs them again before new cases. Committed. |
 | [`benches/`](benches/) | Benchmarks (`divan`): the performance baseline in [`benches/baseline.rs`](benches/baseline.rs). |
@@ -598,7 +598,9 @@ them without a strong reason.
 
 Licenses: MIT or MIT/Apache-2.0 for most crates, Apache-2.0 for `agent-client-protocol-schema`,
 MPL-2.0 for `contracts`, and the WTFPL for `tree-sitter-gitcommit`; all are compatible with
-AGPL-3.0. Versions listed are those current
+AGPL-3.0. The themes made from Vim's color schemes (`runtime/themes/vim/`) are under the Vim
+license, which is compatible with the GPL (its clause II.2.e) and so with AGPL-3.0; they keep
+the license's text and each scheme's header with its authors' contact details. Versions listed are those current
 when the decision was made; use the version in `Cargo.lock` once the crate is added.
 
 ### 8.4 Terminal UI with ratatui

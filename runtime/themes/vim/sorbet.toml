@@ -1,0 +1,90 @@
+# Vim's `sorbet` color scheme as a guru theme: `:colorscheme sorbet`.
+# Made from colors/sorbet.vim of Vim 9.1.2141 by generate.vim in this directory;
+# run it again rather than editing this file. Distributed under the Vim license,
+# in LICENSE in this directory. See `:help vim-themes`. The scheme's header:
+#
+# Name:         sorbet
+# Description:  A shallow grave, a monument to the ruined age.
+# Author:       Maxence Weynans <neutaaaaan@gmail.com>
+# Maintainer:   Maxence Weynans <neutaaaaan@gmail.com>
+# URL:          https://github.com/vim/colorschemes
+# License:      Vim License (see `:help license`)`
+# Last Change:  2025 Oct 08
+
+[groups]
+# Screen elements.
+Normal = { fg = "#dadada", bg = "#161821" }
+NonText = { fg = "#707070" }
+EndOfBuffer = { fg = "#5f5f87" }
+SpecialKey = { fg = "#5f5f87", bold = true }
+Whitespace = { link = "SpecialKey" }
+LineNr = { fg = "#5f5f87" }
+CursorLineNr = { fg = "#d7d7ff", bg = "#363841" }
+CursorLine = { bg = "#363841" }
+SignColumn = { fg = "#dadada" }
+StatusLine = { fg = "#000000", bg = "#d7d7ff", bold = true }
+StatusLineNC = { fg = "#8787af", bg = "#000000", reverse = true }
+VertSplit = { fg = "#5f5f87" }
+TabLine = { fg = "#8787af", bg = "#000000", reverse = true }
+TabLineSel = { fg = "#000000", bg = "#d7d7ff", bold = true }
+TabLineFill = { fg = "#dadada" }
+Title = {}
+ErrorMsg = { link = "Error" }
+WarningMsg = { fg = "#dadada" }
+MoreMsg = { fg = "#dadada" }
+ModeMsg = { fg = "#dadada", bold = true }
+Question = { fg = "#dadada" }
+Visual = { fg = "#ffaf00", bg = "#000000", reverse = true }
+Search = { fg = "#00afff", bg = "#000000", reverse = true }
+IncSearch = { fg = "#ffaf00", bg = "#000000", reverse = true }
+MatchParen = { fg = "#ff00af", bold = true }
+Pmenu = { fg = "#000000", bg = "#a6a8b1" }
+PmenuSel = { fg = "#000000", bg = "#d7d7ff" }
+PmenuMatch = { fg = "#d7005f", bg = "#a6a8b1" }
+PmenuMatchSel = { fg = "#d7005f", bg = "#d7d7ff", bold = true }
+Directory = { fg = "#dadada" }
+DiffAdd = { fg = "#00af5f", bg = "#000000", reverse = true }
+DiffChange = { fg = "#87afff", bg = "#000000", reverse = true }
+DiffDelete = { fg = "#d7005f", bg = "#000000", reverse = true }
+DiffText = { fg = "#ff87ff", bg = "#000000", reverse = true }
+Folded = { fg = "#5f5f87", bg = "#161821" }
+
+# Syntax.
+Comment = { fg = "#af87d7" }
+Constant = { fg = "#d75f5f" }
+String = { fg = "#d7af5f" }
+Character = { link = "Constant" }
+Number = { link = "Constant" }
+Boolean = { link = "Constant" }
+Float = { link = "Constant" }
+Identifier = { fg = "#87d75f" }
+Function = { link = "Identifier" }
+Statement = { fg = "#87afd7" }
+Conditional = { link = "Statement" }
+Repeat = { link = "Statement" }
+Label = { link = "Statement" }
+Operator = { link = "Statement" }
+Keyword = { link = "Statement" }
+Exception = { link = "Statement" }
+PreProc = { fg = "#87afd7" }
+Include = { link = "PreProc" }
+Define = { link = "PreProc" }
+Macro = { link = "PreProc" }
+PreCondit = { link = "PreProc" }
+Type = { fg = "#87afd7" }
+StorageClass = { link = "Type" }
+Structure = { link = "Type" }
+Typedef = { link = "Type" }
+Special = { fg = "#5fafaf" }
+SpecialChar = { link = "Special" }
+Tag = { link = "Special" }
+Delimiter = { link = "Special" }
+SpecialComment = { link = "Special" }
+Debug = { link = "Special" }
+Underlined = { fg = "#dadada", underline = true }
+Ignore = { fg = "#dadada" }
+Error = { fg = "#ff5f5f", bg = "#000000", bold = true, reverse = true }
+Todo = { fg = "#5fd7af", bold = true, reverse = true }
+Added = { fg = "#87d75f" }
+Changed = { fg = "#87afd7" }
+Removed = { fg = "#d75f5f" }
