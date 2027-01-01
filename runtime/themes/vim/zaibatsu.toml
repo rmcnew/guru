@@ -1,0 +1,89 @@
+# Vim's `zaibatsu` color scheme as a guru theme: `:colorscheme zaibatsu`.
+# Made from colors/zaibatsu.vim of Vim 9.1.2141 by generate.vim in this directory;
+# run it again rather than editing this file. Distributed under the Vim license,
+# in LICENSE in this directory. See `:help vim-themes`. The scheme's header:
+#
+# Name:         zaibatsu
+# Description:  "If you believe the journalists, he's the single wealthiest individual, period. As rich as some zaibatsu. But there's the catch, really: is he an individual? In the sense that you are, or I am? No." -- William Gibson, Count Zero
+# Author:       Romain Lafourcade <romainlafourcade@gmail.com>
+# URL:          https://github.com/vim/colorschemes
+# License:      Same as Vim
+# Last Change:  2025 Oct 08
+
+[groups]
+# Screen elements.
+Normal = { fg = "#ffffff", bg = "#0e0024" }
+NonText = { fg = "#878092", bg = "#0e0024" }
+EndOfBuffer = { fg = "#afafff", bg = "#0e0024" }
+SpecialKey = { fg = "#878092" }
+Whitespace = { link = "SpecialKey" }
+LineNr = { fg = "#afafff" }
+CursorLineNr = { link = "CursorLine" }
+CursorLine = { bg = "#362b49" }
+SignColumn = { fg = "#00afff" }
+StatusLine = { fg = "#0e0024", bg = "#ffffff" }
+StatusLineNC = { fg = "#0e0024", bg = "#afaab6" }
+VertSplit = { fg = "#afafff" }
+TabLine = { link = "StatusLineNC" }
+TabLineSel = { link = "StatusLine" }
+TabLineFill = { link = "StatusLineNC" }
+Title = {}
+ErrorMsg = { fg = "#ffffff", bg = "#d70000" }
+WarningMsg = { fg = "#ffafff" }
+MoreMsg = { fg = "#87ffff" }
+ModeMsg = { fg = "#0e0024", bg = "#87ff00" }
+Question = { fg = "#87ff00" }
+Visual = { fg = "#0e0024", bg = "#5fd7ff" }
+Search = { fg = "#87ffff", bg = "#0e0024", reverse = true }
+IncSearch = { fg = "#ffaf00", bg = "#0e0024", reverse = true }
+MatchParen = { reverse = true }
+Pmenu = { fg = "#0e0024", bg = "#ffffff" }
+PmenuSel = { fg = "#0e0024", bg = "#afafff" }
+PmenuMatch = { fg = "#d700ff", bg = "#ffffff" }
+PmenuMatchSel = { fg = "#d700ff", bg = "#afafff" }
+Directory = { fg = "#87ffff" }
+DiffAdd = { fg = "#87ff00", bg = "#362b49", reverse = true }
+DiffChange = { fg = "#afafff", bg = "#362b49", reverse = true }
+DiffDelete = { fg = "#ff5faf", bg = "#362b49", reverse = true }
+DiffText = { fg = "#d7d5db", bg = "#362b49", reverse = true }
+Folded = { fg = "#ffaf00", bg = "#0e0024", reverse = true }
+
+# Syntax.
+Comment = { fg = "#afafff" }
+Constant = { fg = "#ffff5f" }
+String = { link = "Constant" }
+Character = { link = "Constant" }
+Number = { link = "Constant" }
+Boolean = { link = "Constant" }
+Float = { link = "Constant" }
+Identifier = { fg = "#87ffff" }
+Function = { link = "Identifier" }
+Statement = { fg = "#ffafff" }
+Conditional = { link = "Statement" }
+Repeat = { link = "Statement" }
+Label = { link = "Statement" }
+Operator = { link = "Statement" }
+Keyword = { link = "Statement" }
+Exception = { link = "Statement" }
+PreProc = { fg = "#00afff" }
+Include = { link = "PreProc" }
+Define = { link = "PreProc" }
+Macro = { link = "PreProc" }
+PreCondit = { link = "PreProc" }
+Type = { fg = "#ff5faf" }
+StorageClass = { link = "Type" }
+Structure = { link = "Type" }
+Typedef = { link = "Type" }
+Special = { fg = "#87ff00" }
+SpecialChar = { link = "Special" }
+Tag = { link = "Special" }
+Delimiter = { link = "Special" }
+SpecialComment = { link = "Special" }
+Debug = { link = "Special" }
+Underlined = { underline = true }
+Ignore = { fg = "#878092" }
+Error = { fg = "#d70000", bg = "#ffffff", reverse = true }
+Todo = { reverse = true }
+Added = { fg = "#32cd32" }
+Changed = { fg = "#1e90ff" }
+Removed = { fg = "#ff0000" }

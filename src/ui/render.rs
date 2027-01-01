@@ -2561,6 +2561,9 @@ mod tests {
             (ColorDepth::Indexed256, "dark", "dark_256"),
             (ColorDepth::TrueColor, "dark", "dark_truecolor"),
             (ColorDepth::TrueColor, "light", "light_truecolor"),
+            // Made from Vim's color schemes (`:help vim-themes`).
+            (ColorDepth::TrueColor, "desert", "desert_truecolor"),
+            (ColorDepth::TrueColor, "vim", "vim_truecolor"),
         ] {
             let mut config = EditorConfig {
                 width: 30,

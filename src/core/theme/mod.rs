@@ -344,12 +344,59 @@ const CAPTURE_ATTRIBUTES: &[(&str, Attributes)] = &[
     ("@text.strike", Attributes::STRIKETHROUGH),
 ];
 
-/// The built-in themes: their names and sources.
-pub const BUILT_IN: &[(&str, &str)] = &[
-    ("ansi", include_str!("../../../runtime/themes/ansi.toml")),
-    ("dark", include_str!("../../../runtime/themes/dark.toml")),
-    ("light", include_str!("../../../runtime/themes/light.toml")),
-];
+/// Declares the built-in themes, each by its name and its file under `runtime/themes/`.
+macro_rules! built_in_themes {
+    ($($name:literal => $file:literal,)*) => {
+        /// The built-in themes: their names and sources. guru's own come first, then those
+        /// made from Vim's color schemes (`:help vim-themes`).
+        pub const BUILT_IN: &[(&str, &str)] = &[
+            $(($name, include_str!(concat!("../../../runtime/themes/", $file))),)*
+        ];
+
+        /// The file of each theme of [`BUILT_IN`], in the same order, for error messages.
+        const BUILT_IN_FILES: &[&str] = &[$(concat!("runtime/themes/", $file),)*];
+    };
+}
+
+built_in_themes! {
+    "ansi" => "ansi.toml",
+    "dark" => "dark.toml",
+    "light" => "light.toml",
+    // Made from Vim's color schemes by `runtime/themes/vim/generate.vim`.
+    "blue" => "vim/blue.toml",
+    "catppuccin" => "vim/catppuccin.toml",
+    "catppuccin-light" => "vim/catppuccin-light.toml",
+    "darkblue" => "vim/darkblue.toml",
+    "delek" => "vim/delek.toml",
+    "desert" => "vim/desert.toml",
+    "elflord" => "vim/elflord.toml",
+    "evening" => "vim/evening.toml",
+    "habamax" => "vim/habamax.toml",
+    "industry" => "vim/industry.toml",
+    "koehler" => "vim/koehler.toml",
+    "lunaperche" => "vim/lunaperche.toml",
+    "lunaperche-light" => "vim/lunaperche-light.toml",
+    "morning" => "vim/morning.toml",
+    "murphy" => "vim/murphy.toml",
+    "pablo" => "vim/pablo.toml",
+    "peachpuff" => "vim/peachpuff.toml",
+    "quiet" => "vim/quiet.toml",
+    "quiet-light" => "vim/quiet-light.toml",
+    "retrobox" => "vim/retrobox.toml",
+    "retrobox-light" => "vim/retrobox-light.toml",
+    "ron" => "vim/ron.toml",
+    "shine" => "vim/shine.toml",
+    "slate" => "vim/slate.toml",
+    "sorbet" => "vim/sorbet.toml",
+    "torte" => "vim/torte.toml",
+    "unokai" => "vim/unokai.toml",
+    "vim" => "vim/vim.toml",
+    "vim-light" => "vim/vim-light.toml",
+    "wildcharm" => "vim/wildcharm.toml",
+    "wildcharm-light" => "vim/wildcharm-light.toml",
+    "zaibatsu" => "vim/zaibatsu.toml",
+    "zellner" => "vim/zellner.toml",
+}
 
 /// The theme for terminals of a depth when the configuration names none: `dark` with 256
 /// colors or more, `ansi` with 16.
@@ -441,14 +488,16 @@ impl Theme {
     /// # }
     /// ```
     pub fn built_in(name: &str, depth: ColorDepth) -> Result<Theme, ThemeError> {
-        let (name, source) =
-            BUILT_IN
-                .iter()
-                .find(|(n, _)| *n == name)
-                .ok_or_else(|| ThemeError::NotFound {
-                    name: name.to_string(),
-                })?;
-        Theme::parse(name, source, &format!("runtime/themes/{name}.toml"), depth)
+        let found = BUILT_IN
+            .iter()
+            .position(|(n, _)| *n == name)
+            .and_then(|i| Some((BUILT_IN.get(i)?, *BUILT_IN_FILES.get(i)?)));
+        let Some(((name, source), file)) = found else {
+            return Err(ThemeError::NotFound {
+                name: name.to_string(),
+            });
+        };
+        Theme::parse(name, source, file, depth)
     }
 
     /// Parses a theme; `file` names it in error messages.
@@ -730,6 +779,7 @@ mod tests {
 
     #[test]
     fn every_built_in_theme_parses_at_every_depth_and_styles_every_group() {
+        let mut plain = Vec::new();
         for (name, _) in BUILT_IN {
             for depth in [
                 ColorDepth::Ansi16,
@@ -756,13 +806,21 @@ mod tests {
                     Group::GitBlame,
                     Group::ConflictMarker,
                 ] {
-                    assert!(!theme.group(group).is_plain(), "{name}: {group:?}");
+                    if theme.group(group).is_plain() {
+                        plain.push(format!("{name}: {group:?}"));
+                    }
                 }
                 for capture in ["comment", "string", "keyword", "function", "type"] {
-                    assert!(!theme.capture(capture).is_plain(), "{name}: @{capture}");
+                    if theme.capture(capture).is_plain() {
+                        plain.push(format!("{name}: @{capture}"));
+                    }
                 }
             }
         }
+        // Vim's lunaperche draws identifiers, and so functions, as plain text.
+        let plain_in_vim = ["lunaperche: @function", "lunaperche-light: @function"];
+        plain.retain(|p| !plain_in_vim.contains(&p.as_str()));
+        assert!(plain.is_empty(), "{}", plain.join("\n"));
     }
 
     #[test]
@@ -874,5 +932,91 @@ mod tests {
         );
         assert_eq!(default_name(ColorDepth::Ansi16), "ansi");
         assert_eq!(default_name(ColorDepth::TrueColor), "dark");
+    }
+
+    /// Each built-in theme's file, which error messages name, is the one it is read from.
+    #[test]
+    fn built_in_theme_files_line_up_with_their_themes() {
+        assert_eq!(BUILT_IN_FILES.len(), BUILT_IN.len());
+        for ((name, _), file) in BUILT_IN.iter().zip(BUILT_IN_FILES) {
+            let own = format!("runtime/themes/{name}.toml");
+            let vim = format!("runtime/themes/vim/{name}.toml");
+            assert!(*file == own || *file == vim, "{name}: {file}");
+        }
+    }
+
+    /// The script that makes the Vim themes lists every group of guru's, so that a theme
+    /// gets a group that Vim has (`:help vim-themes`).
+    #[test]
+    fn the_vim_theme_script_lists_every_group() {
+        let script = include_str!("../../../runtime/themes/vim/generate.vim");
+        for group in Group::ALL {
+            let quoted = format!("'{}'", group.name());
+            assert!(script.contains(&quoted), "generate.vim lacks {quoted}");
+        }
+    }
+
+    /// `:help vim-themes`: a theme keeps Vim's colors and links, and a group Vim does not
+    /// have takes guru's default link, except `Whitespace`, which Vim draws as `SpecialKey`.
+    #[test]
+    fn vim_themes_keep_the_colors_and_links_of_vims_schemes() {
+        let desert = Theme::built_in("desert", ColorDepth::TrueColor).expect("desert");
+        let normal = desert.group(Group::Normal);
+        assert_eq!(normal.fg, Some(Color::Rgb(0xff, 0xff, 0xff)));
+        assert_eq!(normal.bg, Some(Color::Rgb(0x33, 0x33, 0x33)));
+        // `Function` links to `Identifier`, and `@function` to `Function`.
+        assert_eq!(
+            desert.capture("function").fg,
+            Some(Color::Rgb(0x89, 0xfb, 0x98))
+        );
+        assert_eq!(
+            desert.group(Group::Whitespace),
+            desert.group(Group::SpecialKey)
+        );
+        assert_eq!(
+            desert.group(Group::GitSignAdd),
+            desert.lookup_group("Added")
+        );
+
+        // Vim's default scheme leaves the text's colors to the terminal.
+        let vim = Theme::built_in("vim", ColorDepth::TrueColor).expect("vim");
+        assert!(vim.group(Group::Normal).is_plain());
+        let statement = vim.lookup_group("Statement");
+        assert_eq!(statement.fg, Some(Color::Rgb(0xff, 0xff, 0x60)));
+        assert!(statement.attributes.contains(Attributes::BOLD));
+    }
+
+    /// A scheme with two versions gives `{name}`, the dark one, and `{name}-light`.
+    #[test]
+    fn vim_schemes_with_two_versions_have_a_dark_and_a_light_theme() {
+        let brightness = |color| match color {
+            Some(Color::Rgb(r, g, b)) => Some(u32::from(r) + u32::from(g) + u32::from(b)),
+            _ => None,
+        };
+        let pairs: Vec<(&str, &str)> = BUILT_IN
+            .iter()
+            .filter_map(|(name, _)| Some((name.strip_suffix("-light")?, *name)))
+            .collect();
+        assert_eq!(pairs.len(), 6, "{pairs:?}");
+        for (dark, light) in pairs {
+            let dark = Theme::built_in(dark, ColorDepth::TrueColor).expect(dark);
+            let light = Theme::built_in(light, ColorDepth::TrueColor).expect(light);
+            let backgrounds = (
+                brightness(dark.group(Group::Normal).bg),
+                brightness(light.group(Group::Normal).bg),
+            );
+            match backgrounds {
+                (Some(dark_bg), Some(light_bg)) => {
+                    assert!(light_bg > dark_bg, "{}: {backgrounds:?}", light.name());
+                }
+                // `vim` and `vim-light` leave the background to the terminal.
+                _ => assert_ne!(
+                    dark.lookup_group("Comment"),
+                    light.lookup_group("Comment"),
+                    "{}",
+                    light.name()
+                ),
+            }
+        }
     }
 }

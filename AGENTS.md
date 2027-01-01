@@ -156,14 +156,14 @@ Consequences for agents:
 | [`.cargo/audit.toml`](.cargo/audit.toml) | `cargo audit` configuration (ignores `RUSTSEC-2026-0543` for unused optional `chrono`, guarded in CI and `git-hooks/pre-commit`). |
 | [`clippy.toml`](clippy.toml) | Clippy configuration (allows `.unwrap()` / `.expect()` in tests while banning them in production code). |
 | [`src/`](src/) | The library ([`src/lib.rs`](src/lib.rs), one module per subsystem) and the thin binary ([`src/main.rs`](src/main.rs)). Rendering snapshots live in [`src/ui/snapshots/`](src/ui/snapshots/). |
-| [`runtime/`](runtime/) | Files built into the binary: the help pages in [`runtime/doc/`](runtime/doc/), Markdown with `{#tag}` targets, which `:help` shows, and the built-in themes in [`runtime/themes/`](runtime/themes/). |
-| [`tests/`](tests/) | Integration tests: layer rules, error-type coverage, environment conformance, release-mode contracts, the binary's command-line output, editing cases checked against Vim ([`tests/editing/`](tests/editing/)), the line diff checked against Vim's ([`tests/diff_vim.rs`](tests/diff_vim.rs), with fixtures in [`tests/diff/`](tests/diff/)), file-change scenarios, the remote feature matrix, end-to-end tests in a pseudo-terminal, the fuzz targets ([`tests/fuzz.rs`](tests/fuzz.rs)), and tests against real language servers and remote environments (an `sshd` the test starts, and Podman), ignored by default. |
+| [`runtime/`](runtime/) | Files built into the binary: the help pages in [`runtime/doc/`](runtime/doc/), Markdown with `{#tag}` targets, which `:help` shows, and the built-in themes in [`runtime/themes/`](runtime/themes/): guru's own, and in [`runtime/themes/vim/`](runtime/themes/vim/) those made from Vim's color schemes by the script there (`generate.vim`, run with Vim), under the Vim license, whose text is there too. |
+| [`tests/`](tests/) | Integration tests: layer rules, error-type coverage, environment conformance, release-mode contracts, the binary's command-line output, editing cases checked against Vim ([`tests/editing/`](tests/editing/)), the line diff checked against Vim's ([`tests/diff_vim.rs`](tests/diff_vim.rs), with fixtures in [`tests/diff/`](tests/diff/)), the script that makes the Vim themes, run with Vim ([`tests/vim_themes.rs`](tests/vim_themes.rs)), file-change scenarios, the remote feature matrix, end-to-end tests in a pseudo-terminal, the fuzz targets ([`tests/fuzz.rs`](tests/fuzz.rs)), and tests against real language servers and remote environments (an `sshd` the test starts, and Podman), ignored by default. |
 | [`proptest-regressions/`](proptest-regressions/) | Inputs that once failed a property test; `proptest` runs them again before new cases. Committed. |
 | [`benches/`](benches/) | Benchmarks (`divan`): the performance baseline in [`benches/baseline.rs`](benches/baseline.rs). |
 | [`.devcontainer/`](.devcontainer/) | Development container: its definition (`devcontainer.json`), image (`Containerfile`), and configuration for Podman inside it (`containers.conf`). |
 | [`git-hooks/`](git-hooks/) | Version-controlled git hooks and the script that installs them. |
 | [`designs/`](designs/) | Design documents, named `<topic>_<YYYY-MM-DD>.md`. Those for finished work are kept in [`designs/completed/`](designs/completed/), among them the current architecture, [`initial_design_2026-12-13.md`](designs/completed/initial_design_2026-12-13.md), and the 1.0 security review, which ties each threat to its tests, [`security_review_2026-12-25.md`](designs/completed/security_review_2026-12-25.md). |
-| [`.github/workflows/`](.github/workflows/) | CI (`build-and-test.yml`), the weekly fuzzing job (`fuzz.yml`), the release binaries built from a version tag into a draft GitHub release (`release.yml`), and publishing to crates.io (`publish.yml`). |
+| [`.github/workflows/`](.github/workflows/) | CI (`build-and-test.yml`), the weekly fuzzing job (`fuzz.yml`), the release binaries built from a version tag into a draft GitHub release (`release.yml`, whose archives carry the licenses, the Vim themes' included, at their paths in the repository; `tests/themes.rs` checks the list), and publishing to crates.io (`publish.yml`). |
 | [`code_reviews/`](code_reviews/) | Code reviews of milestone branches, named `<branch>.md`, with their findings. Finished reviews are kept in [`code_reviews/completed/`](code_reviews/completed/). |
 | [`plans/`](plans/) | Implementation plans, named `<topic>_<YYYY-MM-DD>.md`. Finished plans are kept in [`plans/completed/`](plans/completed/), among them the 1.0 plan, [`implementation_plan_2026-12-16.md`](plans/completed/implementation_plan_2026-12-16.md). |
 | [`SECURITY.md`](SECURITY.md) | Vulnerability reporting policy. |
@@ -598,7 +598,9 @@ them without a strong reason.
 
 Licenses: MIT or MIT/Apache-2.0 for most crates, Apache-2.0 for `agent-client-protocol-schema`,
 MPL-2.0 for `contracts`, and the WTFPL for `tree-sitter-gitcommit`; all are compatible with
-AGPL-3.0. Versions listed are those current
+AGPL-3.0. The themes made from Vim's color schemes (`runtime/themes/vim/`) are under the Vim
+license, which is compatible with the GPL (its clause II.2.e) and so with AGPL-3.0; they keep
+the license's text and each scheme's header with its authors' contact details. Versions listed are those current
 when the decision was made; use the version in `Cargo.lock` once the crate is added.
 
 ### 8.4 Terminal UI with ratatui
@@ -898,6 +900,13 @@ AI providers. Treat every boundary as hostile.
   Without `vim`, local runs skip the
   comparison with a notice; CI fails instead. Behavior checked against interactive Vim by
   hand, where `vim -es` differs, gets a comment naming the Vim version.
+- **The Vim themes' script.** [`tests/vim_themes.rs`](tests/vim_themes.rs) runs
+  `runtime/themes/vim/generate.vim` with Vim: its own checks (`g:themes_self_test`), schemes
+  it must refuse or report and groups whose names TOML cannot take bare (from a temporary
+  `g:themes_source`, written to a temporary `g:themes_output`), and, when the installed Vim
+  is the one that made them, that the committed themes are what it makes; with another Vim,
+  that comparison is skipped with a notice. Without `vim`, local runs skip these tests with a
+  notice; CI fails instead.
 - **Diff and Git against the real programs.** [`tests/diff_vim.rs`](tests/diff_vim.rs)
   compares the line diff with Vim's on the fixtures in [`tests/diff/`](tests/diff/) and on
   generated texts. The Git service's tests (`src/git/tests.rs`) run the real `git` in

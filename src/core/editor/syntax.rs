@@ -835,4 +835,26 @@ mod tests {
         );
         assert_eq!(editor.theme().name(), "light");
     }
+
+    /// `:help vim-themes`: Vim's schemes are built in, a light version as `{name}-light`.
+    #[test]
+    fn colorscheme_switches_to_and_completes_the_themes_of_vims_schemes() {
+        let (mut editor, _) = editor_on("a.txt", "text", EditorConfig::default());
+        keys(&mut editor, ":colo retrobox-light<CR>");
+        assert_eq!(editor.theme().name(), "retrobox-light");
+        keys(&mut editor, ":colo vim<CR>");
+        assert_eq!(editor.theme().name(), "vim");
+        keys(&mut editor, ":colo default<CR>");
+        assert_eq!(
+            message_text(&editor),
+            "E185: Cannot find color scheme 'default'"
+        );
+        keys(&mut editor, ":colo retro<Tab>");
+        assert_eq!(editor.command_line(), "colo retrobox");
+        let menu = editor.command_line_menu().map(|m| m.items.to_vec());
+        assert_eq!(
+            menu,
+            Some(vec!["retrobox".to_string(), "retrobox-light".to_string()])
+        );
+    }
 }

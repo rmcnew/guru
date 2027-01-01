@@ -1,0 +1,88 @@
+# Vim's `lunaperche` color scheme, dark version, as a guru theme: `:colorscheme lunaperche`.
+# Made from colors/lunaperche.vim of Vim 9.1.2141 by generate.vim in this directory;
+# run it again rather than editing this file. Distributed under the Vim license,
+# in LICENSE in this directory. See `:help vim-themes`. The scheme's header:
+#
+# Name:         Perchè il sole a Milano? Portofino? Dimmi la luna perchè?
+# Description:  White(perchè il sole)/Black(la luna perchè?) background colorscheme.
+# Author:       Maxim Kim <habamax@gmail.com>
+# URL:          https://www.github.com/vim/colorschemes
+# Last Change:  2025 Oct 22
+
+[groups]
+# Screen elements.
+Normal = { fg = "#c6c6c6", bg = "#000000" }
+NonText = { fg = "#585858" }
+EndOfBuffer = { fg = "#585858" }
+SpecialKey = { fg = "#585858" }
+Whitespace = { link = "SpecialKey" }
+LineNr = { fg = "#585858" }
+CursorLineNr = { fg = "#ffffff", bold = true }
+CursorLine = { bg = "#262626" }
+SignColumn = {}
+StatusLine = { fg = "#c6c6c6", bg = "#000000", bold = true, reverse = true }
+StatusLineNC = { fg = "#767676", bg = "#000000", reverse = true }
+VertSplit = { fg = "#767676", bg = "#767676" }
+TabLine = { fg = "#000000", bg = "#767676" }
+TabLineSel = { fg = "#000000", bg = "#c6c6c6", bold = true }
+TabLineFill = { fg = "#000000", bg = "#767676" }
+Title = { bold = true }
+ErrorMsg = { fg = "#ff5f5f", bg = "#ffffff", reverse = true }
+WarningMsg = { fg = "#ff5f5f" }
+MoreMsg = { fg = "#5fd75f" }
+ModeMsg = { fg = "#ffd787", reverse = true }
+Question = { fg = "#ff87ff" }
+Visual = { bg = "#104070" }
+Search = { bg = "#3a4a3a" }
+IncSearch = { bg = "#5f431f" }
+MatchParen = { fg = "#ff00af", bold = true }
+Pmenu = { bg = "#303030" }
+PmenuSel = { bg = "#4e4e4e" }
+PmenuMatch = { fg = "#d787d7", bg = "#303030" }
+PmenuMatchSel = { fg = "#d787d7", bg = "#4e4e4e" }
+Directory = { fg = "#5fafff", bold = true }
+DiffAdd = { bg = "#273923" }
+DiffChange = { bg = "#37352f" }
+DiffDelete = { fg = "#767676", bg = "#2f1f1a" }
+DiffText = { bg = "#0f4f4f" }
+Folded = { fg = "#767676", bg = "#303030" }
+
+# Syntax.
+Comment = { fg = "#5fafff" }
+Constant = { fg = "#ff87ff" }
+String = { fg = "#ffd787" }
+Character = { link = "Constant" }
+Number = { link = "Constant" }
+Boolean = { link = "Constant" }
+Float = { link = "Number" }
+Identifier = {}
+Function = { link = "Identifier" }
+Statement = { fg = "#e4e4e4", bold = true }
+Conditional = { link = "Statement" }
+Repeat = { link = "Statement" }
+Label = { link = "Statement" }
+Operator = { link = "Statement" }
+Keyword = { link = "Statement" }
+Exception = { link = "Statement" }
+PreProc = { fg = "#5fd7d7" }
+Include = { link = "PreProc" }
+Define = { link = "PreProc" }
+Macro = { link = "PreProc" }
+PreCondit = { link = "PreProc" }
+Type = { fg = "#5fd75f" }
+StorageClass = { link = "Type" }
+Structure = { link = "Type" }
+Typedef = { link = "Type" }
+Special = { fg = "#5fafaf" }
+SpecialChar = { link = "Special" }
+Tag = { link = "Special" }
+Delimiter = { link = "Special" }
+SpecialComment = { link = "Special" }
+Debug = { link = "Special" }
+Underlined = { underline = true }
+Ignore = {}
+Error = { fg = "#ff5f5f", bg = "#ffffff", reverse = true }
+Todo = { bold = true }
+Added = { fg = "#5fd75f" }
+Changed = { fg = "#5fafff" }
+Removed = { fg = "#ff5f5f" }

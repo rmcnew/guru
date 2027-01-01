@@ -1,0 +1,92 @@
+# Vim's `catppuccin` color scheme, dark version, as a guru theme: `:colorscheme catppuccin`.
+# Made from colors/catppuccin.vim of Vim 9.1.2141 by generate.vim in this directory;
+# run it again rather than editing this file. Distributed under the Vim license,
+# in LICENSE in this directory. See `:help vim-themes`. The scheme's header:
+#
+# Name:         Catppuccin Latte (for light) and Mocha (for dark)
+# Description:  Soothing pastel theme for the high-spirited!
+# Author:       The Catppuccin Community <catppuccin.com>
+# Maintainer:   Mao-Yining <mao.yining@outlook.com>
+# URL:          https://www.github.com/vim/colorschemes
+# Last Change:  2026 Jan 31
+
+[groups]
+# Screen elements.
+Normal = { fg = "#cdd6f4", bg = "#1e1e2e" }
+NonText = { fg = "#6c7086" }
+EndOfBuffer = { fg = "#45475a" }
+SpecialKey = { link = "NonText" }
+Whitespace = { link = "SpecialKey" }
+LineNr = { fg = "#45475a" }
+CursorLineNr = { fg = "#b4befe" }
+CursorLine = { bg = "#2a2b3c" }
+SignColumn = { fg = "#45475a" }
+StatusLine = { fg = "#cdd6f4", bg = "#11111b" }
+StatusLineNC = { fg = "#45475a", bg = "#181825" }
+VertSplit = { fg = "#11111b" }
+TabLine = { fg = "#6c7086", bg = "#11111b" }
+TabLineSel = { fg = "#cdd6f4", bg = "#1e1e2e" }
+TabLineFill = { bg = "#181825" }
+Title = { fg = "#89b4fa", bold = true }
+ErrorMsg = { fg = "#f38ba8", bold = true }
+WarningMsg = { fg = "#f9e2af" }
+MoreMsg = { fg = "#89b4fa" }
+ModeMsg = { fg = "#cdd6f4", bold = true }
+Question = { fg = "#89b4fa" }
+Visual = { bg = "#45475a" }
+Search = { fg = "#cdd6f4", bg = "#3e5767" }
+IncSearch = { link = "CurSearch" }
+MatchParen = { fg = "#fab387", bold = true }
+Pmenu = { fg = "#9399b2", bg = "#181825" }
+PmenuSel = { bg = "#313244", bold = true }
+PmenuMatch = { fg = "#cdd6f4", bold = true }
+PmenuMatchSel = { bold = true }
+Directory = { fg = "#89b4fa" }
+DiffAdd = { bg = "#364143" }
+DiffChange = { bg = "#25293c" }
+DiffDelete = { bg = "#443244" }
+DiffText = { bg = "#3e4b6b" }
+Folded = { fg = "#89b4fa" }
+
+# Syntax.
+Comment = { fg = "#9399b2" }
+Constant = { fg = "#fab387" }
+String = { fg = "#a6e3a1" }
+Character = { fg = "#94e2d5" }
+Number = { link = "Constant" }
+Boolean = { link = "Constant" }
+Float = { link = "Constant" }
+Identifier = { fg = "#f2cdcd" }
+Function = { fg = "#89b4fa" }
+Statement = { fg = "#cba6f7" }
+Conditional = { fg = "#cba6f7" }
+Repeat = { fg = "#cba6f7" }
+Label = { fg = "#74c7ec" }
+Operator = { fg = "#89dceb" }
+Keyword = { fg = "#cba6f7" }
+Exception = { fg = "#cba6f7" }
+PreProc = { fg = "#f5c2e7" }
+Include = { fg = "#cba6f7" }
+Define = { link = "PreProc" }
+Macro = { fg = "#cba6f7" }
+PreCondit = { link = "PreProc" }
+Type = { fg = "#f9e2af" }
+StorageClass = { fg = "#f9e2af" }
+Structure = { fg = "#f9e2af" }
+Typedef = { link = "Type" }
+Special = { fg = "#f5c2e7" }
+SpecialChar = { link = "Special" }
+Tag = { fg = "#b4befe", bold = true }
+Delimiter = { fg = "#9399b2" }
+SpecialComment = { link = "Special" }
+Debug = { link = "Special" }
+Underlined = { underline = true }
+Ignore = { link = "Comment" }
+Error = { fg = "#f38ba8" }
+Todo = { fg = "#f2cdcd", bold = true }
+Added = { fg = "#a6e3a1" }
+Changed = { fg = "#89b4fa" }
+Removed = { fg = "#f38ba8" }
+
+# Groups linked to.
+CurSearch = { fg = "#cdd6f4", bg = "#89556b" }

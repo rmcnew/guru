@@ -57,7 +57,13 @@ jobs:
         run: |
           name="guru-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir "$name"
-          cp "target/${{ matrix.target }}/release/guru" LICENSE README.md "$name/"
+          cp "target/${{ matrix.target }}/release/guru" "$name/"
+          # The documents go in at their paths in the repository, so that README.md's links to
+          # them work. The binary builds in the themes made from Vim's color schemes, which
+          # need the Vim license beside them. tests/themes.rs checks this list.
+          for file in LICENSE README.md runtime/themes/vim/LICENSE; do
+            install -D -m 644 "$file" "$name/$file"
+          done
           tar -czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
 

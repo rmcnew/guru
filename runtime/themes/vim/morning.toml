@@ -1,0 +1,90 @@
+# Vim's `morning` color scheme as a guru theme: `:colorscheme morning`.
+# Made from colors/morning.vim of Vim 9.1.2141 by generate.vim in this directory;
+# run it again rather than editing this file. Distributed under the Vim license,
+# in LICENSE in this directory. See `:help vim-themes`. The scheme's header:
+#
+# Name:         morning
+# Description:  Colorscheme with light grey background.
+# Author:       Original author Bram Moolenaar <Bram@vim.org>
+# Maintainer:   Original maintainer Bram Moolenaar <Bram@vim.org>
+# URL:          https://github.com/vim/colorschemes
+# License:      Same as Vim
+# Last Change:  2025 Oct 08
+
+[groups]
+# Screen elements.
+Normal = { fg = "#000000", bg = "#e4e4e4" }
+NonText = { fg = "#0000ff", bg = "#bcbcbc", bold = true }
+EndOfBuffer = { fg = "#0000ff", bg = "#cccccc", bold = true }
+SpecialKey = { fg = "#bcbcbc" }
+Whitespace = { link = "SpecialKey" }
+LineNr = { fg = "#a52a2a" }
+CursorLineNr = { fg = "#a52a2a", bold = true }
+CursorLine = { bg = "#d3d3d3" }
+SignColumn = { fg = "#00008b" }
+StatusLine = { fg = "#eeeeee", bg = "#000000", bold = true }
+StatusLineNC = { fg = "#bcbcbc", bg = "#000000" }
+VertSplit = { fg = "#bcbcbc", bg = "#000000" }
+TabLine = { fg = "#000000", bg = "#bcbcbc", underline = true }
+TabLineSel = { fg = "#000000", bg = "#e4e4e4", bold = true }
+TabLineFill = { reverse = true }
+Title = { fg = "#a52a2a", bold = true }
+ErrorMsg = { fg = "#ff0000", bg = "#e4e4e4", reverse = true }
+WarningMsg = { fg = "#6a0dad", bold = true }
+MoreMsg = { fg = "#2e8b57", bold = true }
+ModeMsg = { fg = "#000000", bold = true }
+Question = { fg = "#008787", bold = true }
+Visual = { bg = "#d0d0d0" }
+Search = { fg = "#e4e4e4", bg = "#6a0dad" }
+IncSearch = { fg = "#2e8b57", reverse = true }
+MatchParen = { fg = "#e4e4e4", bg = "#6a5acd" }
+Pmenu = { fg = "#000000", bg = "#b2b2b2" }
+PmenuSel = { fg = "#000000", bg = "#ffff00" }
+PmenuMatch = { fg = "#a52a2a", bg = "#b2b2b2" }
+PmenuMatchSel = { fg = "#a52a2a", bg = "#ffff00" }
+Directory = { fg = "#008787", bold = true }
+DiffAdd = { fg = "#ffffff", bg = "#5f875f" }
+DiffChange = { fg = "#ffffff", bg = "#5f87af" }
+DiffDelete = { fg = "#ffffff", bg = "#af5faf" }
+DiffText = { fg = "#000000", bg = "#c6c6c6" }
+Folded = { fg = "#00008b", bg = "#d3d3d3" }
+
+# Syntax.
+Comment = { fg = "#0000ff" }
+Constant = { fg = "#ff00ff", bg = "#eeeeee" }
+String = { link = "Constant" }
+Character = { link = "Constant" }
+Number = { link = "Constant" }
+Boolean = { link = "Constant" }
+Float = { link = "Number" }
+Identifier = { fg = "#008787" }
+Function = { link = "Identifier" }
+Statement = { fg = "#a52a2a", bold = true }
+Conditional = { link = "Statement" }
+Repeat = { link = "Statement" }
+Label = { link = "Statement" }
+Operator = { link = "Statement" }
+Keyword = { link = "Statement" }
+Exception = { link = "Statement" }
+PreProc = { fg = "#6a0dad" }
+Include = { link = "PreProc" }
+Define = { link = "PreProc" }
+Macro = { link = "PreProc" }
+PreCondit = { link = "PreProc" }
+Type = { fg = "#2e8b57", bold = true }
+StorageClass = { link = "Type" }
+Structure = { link = "Type" }
+Typedef = { link = "Type" }
+Special = { fg = "#6a5acd" }
+SpecialChar = { link = "Special" }
+Tag = { link = "Special" }
+Delimiter = { link = "Special" }
+SpecialComment = { link = "Special" }
+Debug = { link = "Special" }
+Underlined = { fg = "#6a5acd", underline = true }
+Ignore = {}
+Error = { fg = "#ff0000", bg = "#e4e4e4", reverse = true }
+Todo = { fg = "#000000", bg = "#ffff00" }
+Added = { fg = "#2e8b57" }
+Changed = { fg = "#1e90ff" }
+Removed = { fg = "#ff0000" }
