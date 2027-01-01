@@ -1209,6 +1209,11 @@ esac
 fn devcontainer_project(home: &Path, project: &Path) -> Result<std::path::PathBuf, Box<dyn Error>> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(project.join(".devcontainer"))?;
+    // Discovery never examines a folder everyone may write, which a folder made without a
+    // mode is under `umask 000` (review H-1).
+    for folder in project.ancestors().take_while(|folder| *folder != home) {
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755))?;
+    }
     std::fs::write(
         project.join(".devcontainer/devcontainer.json"),
         "// A comment, as devcontainer.json may have.\n{\"name\": \"Fake\", \"image\": \"alpine\",}\n",
@@ -1309,6 +1314,38 @@ fn the_devcontainer_offer_starts_and_connects() -> Result<(), Box<dyn Error>> {
     guru.type_keys("q")?;
     guru.type_keys(":qa!\r")?;
     assert_eq!(guru.wait_exit()?, 0);
+    Ok(())
+}
+
+/// The variable that marks the child process of `the_devcontainer_tests_pass_whatever_the_umask`.
+const UMASK_CHILD: &str = "GURU_TEST_UMASK_CHILD";
+
+#[test]
+fn the_devcontainer_tests_pass_whatever_the_umask() -> Result<(), Box<dyn Error>> {
+    // Review H-1: the devcontainer tests run again in a child process with `umask 000`, where
+    // a folder made without a mode is one everyone may write, which discovery never examines.
+    use std::os::unix::fs::PermissionsExt;
+    let name = "the_devcontainer_tests_pass_whatever_the_umask";
+    if std::env::var_os(UMASK_CHILD).is_some() {
+        let probe = tempfile::tempdir()?;
+        let mode = std::fs::metadata(probe.path())?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o777, "the child runs with umask 000");
+        the_devcontainer_offer_closes_on_escape()?;
+        return the_devcontainer_offer_starts_and_connects();
+    }
+    let output = std::process::Command::new("sh")
+        .args(["-c", "umask 000 && exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe()?)
+        .args([name, "--exact"])
+        .env(UMASK_CHILD, "1")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains(&format!("{name} ... ok")), "{stdout}");
     Ok(())
 }
 

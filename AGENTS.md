@@ -929,7 +929,9 @@ AI providers. Treat every boundary as hostile.
   both: this machine reached over SSH is refused, and Podman devcontainers are refused or
   asked about by what they mount and how they are started, with `--network none --ipc
   private`, because the devcontainer's `containers.conf` shares the host's network and IPC
-  namespaces with every container. All are ignored by default (plan A8).
+  namespaces with every container. All but one are ignored by default (plan A8);
+  `the_devcontainer_fixture_is_offered_whatever_the_umask` starts no container and runs in the
+  default suite.
   In the default suite, `env::container`'s unit tests use a fake engine, a shell script whose
   `exec` runs commands on this machine, whose `inspect` prints a JSON file (with an `Id` of 64
   hex digits) and fails for an id listed in its `gone` file, and whose `volume inspect` prints
@@ -940,10 +942,17 @@ AI providers. Treat every boundary as hostile.
   remote environment is just an `EnvId`; `MemoryEnv::with_id` stands for one in service
   tests, `MemoryEnv::set_timeless` reports no modification times, as a container's files
   outside its mounts do, and `MemoryEnv::set_idle` makes it idle for the idle disconnect.
-  `MemoryEnv` follows symbolic links in every component of a path, as the kernel does;
+  `MemoryEnv` follows symbolic links in every component of a path, as the kernel does, and
+  reports a loop of them as `SymlinkLoop`, as the local environment reports `ELOOP`;
   `MemoryEnv::set_owner` gives a path and everything under it an owner (without it, a
   `MemoryEnv` reports none, as SSH hosts and containers do), and `MemoryEnv::set_mode` also
   sets a directory's mode, for devcontainer discovery's ownership rule.
+- **The umask.** Devcontainer discovery never examines a folder everyone may write, so tests
+  that make project folders on this machine set their mode (755) instead of taking the umask's.
+  A test in each of `files/devcontainer.rs`, [`tests/pty.rs`](tests/pty.rs), and
+  [`tests/remote.rs`](tests/remote.rs) runs its file's devcontainer tests again in a child
+  process started with `umask 000`, marked by `GURU_TEST_UMASK_CHILD`, which first checks that
+  a new folder there is one everyone may write.
 - **File scenarios.** [`tests/file_changes.rs`](tests/file_changes.rs) runs the editor core
   with the real file service over `MemoryEnv`: writes, reloads, and changes made by others. It
   also runs the picker service, with scripted `rg` processes for the files and grep sources.

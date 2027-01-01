@@ -184,10 +184,11 @@ impl State {
     }
 
     /// Follows symbolic links from `path`, in every component as the system does; the result
-    /// need not exist. `None` if more than [`MAX_SYMLINKS`] links are followed.
-    fn resolve(&self, path: &[u8]) -> Option<Vec<u8>> {
+    /// need not exist. [`SymlinkLoop`] if more than [`MAX_SYMLINKS`] links are followed, as
+    /// the system's `ELOOP`.
+    fn resolve(&self, path: &[u8]) -> Result<Vec<u8>, SymlinkLoop> {
         if !path.starts_with(b"/") {
-            return Some(path.to_vec());
+            return Ok(path.to_vec());
         }
         // The components still to resolve, the next one last, and the resolved prefix.
         let mut pending: Vec<Vec<u8>> = components(path).rev().map(<[u8]>::to_vec).collect();
@@ -211,7 +212,7 @@ impl State {
                 Some(Node::Symlink(target)) => {
                     hops += 1;
                     if hops > MAX_SYMLINKS {
-                        return None;
+                        return Err(SymlinkLoop);
                     }
                     if target.starts_with(b"/") {
                         current = b"/".to_vec();
@@ -221,7 +222,7 @@ impl State {
                 _ => current = next,
             }
         }
-        Some(current)
+        Ok(current)
     }
 
     /// The owner set with [`MemoryEnv::set_owner`] for `key` or the nearest directory above
@@ -413,7 +414,7 @@ impl MemoryEnv {
         Self::add_parents(&mut state, path.as_bytes());
         let key = state
             .resolve(path.as_bytes())
-            .unwrap_or_else(|| path.as_bytes().to_vec());
+            .unwrap_or_else(|_| path.as_bytes().to_vec());
         let data = data.into();
         if let Some((ino, _)) = state.file(&key) {
             state.tick += 1;
@@ -575,14 +576,9 @@ impl MemoryEnv {
         self.injected(EnvOp::Write, Some(path))?;
         let (target, existing, in_place) = {
             let state = self.lock();
-            let key = state.resolve(path.as_bytes()).ok_or_else(|| {
-                EnvError::new(
-                    EnvOp::Write,
-                    Some(path),
-                    EnvErrorKind::SymlinkLoop,
-                    "too many levels of symbolic links",
-                )
-            })?;
+            let key = state
+                .resolve(path.as_bytes())
+                .map_err(|SymlinkLoop| symlink_loop(EnvOp::Write, path))?;
             let target = env_path(&key, EnvOp::Write, path)?;
             let dir_writable = match parent_of(&key).and_then(|p| state.nodes.get(p)) {
                 Some(Node::Dir { writable }) => *writable,
@@ -799,6 +795,21 @@ fn not_found(op: EnvOp, path: &EnvPath) -> EnvError {
     EnvError::io(op, Some(path), io::Error::from(io::ErrorKind::NotFound))
 }
 
+/// More than [`MAX_SYMLINKS`] links were followed: a loop, or a chain too long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SymlinkLoop;
+
+/// The error of `op` on `path` when following its links is [`SymlinkLoop`], as the system
+/// reports `ELOOP`.
+fn symlink_loop(op: EnvOp, path: &EnvPath) -> EnvError {
+    EnvError::new(
+        op,
+        Some(path),
+        EnvErrorKind::SymlinkLoop,
+        "too many levels of symbolic links",
+    )
+}
+
 impl Environment for MemoryEnv {
     fn id(&self) -> EnvId {
         self.lock().id.clone()
@@ -853,7 +864,9 @@ impl Environment for MemoryEnv {
             self.injected(EnvOp::Read, Some(path))?;
             let mut state = self.lock();
             let key = path.as_bytes().to_vec();
-            let resolved = state.resolve(&key).unwrap_or_else(|| key.clone());
+            let resolved = state
+                .resolve(&key)
+                .map_err(|SymlinkLoop| symlink_loop(EnvOp::Read, path))?;
             let ino = match state.nodes.get(&resolved) {
                 Some(Node::File(ino)) => *ino,
                 Some(Node::Dir { .. }) => {
@@ -909,7 +922,7 @@ impl Environment for MemoryEnv {
             let state = self.lock();
             let key = state
                 .resolve(path.as_bytes())
-                .unwrap_or_else(|| path.as_bytes().to_vec());
+                .map_err(|SymlinkLoop| symlink_loop(EnvOp::Stat, path))?;
             let owner = state.owner_of(&key);
             match state.nodes.get(&key) {
                 Some(Node::File(ino)) => state
@@ -1076,10 +1089,11 @@ impl Environment for MemoryEnv {
             self.injected(EnvOp::Canonicalize, Some(path))?;
             let state = self.lock();
             match state.resolve(path.as_bytes()) {
-                Some(key) if state.nodes.contains_key(&key) => {
+                Ok(key) if state.nodes.contains_key(&key) => {
                     env_path(&key, EnvOp::Canonicalize, path)
                 }
-                _ => Err(not_found(EnvOp::Canonicalize, path)),
+                Ok(_) => Err(not_found(EnvOp::Canonicalize, path)),
+                Err(SymlinkLoop) => Err(symlink_loop(EnvOp::Canonicalize, path)),
             }
         }
         .boxed()

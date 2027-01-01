@@ -5,8 +5,8 @@ expression: screen(&editor)
                                                                 
 ~                                                               
 ~                                                               
-~                                                               
-Starting the devcontainer needs a trusted folder.               
+Starting the devcontainer needs a trusted folder (:Trust /home/m
+e/app asks again).                                              
 /home/me/app has a devcontainer configuration: .devcontainer.jso
 n ("App")                                                       
 [D]o nothing, (S)tart devcontainer:                             

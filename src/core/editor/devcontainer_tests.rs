@@ -370,8 +370,9 @@ fn dont_trust_under_either_name_holds_the_offer_back() {
     let _ = found(&mut editor, "/home/me/link", one_config());
     let effects = keys(&mut editor, "s");
     assert!(container_ups(&effects).is_empty(), "{effects:?}");
+    // The note names the folder whose decision holds it back (review M-3).
     assert!(
-        question(&editor).is_some_and(|q| q.starts_with(TRUST_NOTE)),
+        question(&editor).is_some_and(|q| q.starts_with(&trust_note(&path("/home/me/link")))),
         "{:?}",
         question(&editor)
     );
@@ -551,16 +552,17 @@ fn the_offer_waits_for_startup_commands() {
 }
 
 #[test]
-fn the_offer_waits_for_container_up() {
-    // `+Container up` asks the trust question and then runs; the offer waits for both.
+fn container_up_at_startup_holds_the_offer_back() {
+    // Review L-1: `+Container up` with `detect = "always"` is the devcontainer asked for; the
+    // offer would only ask about starting one again once it ran.
     let startup = Startup {
         commands: vec!["Container up".to_owned()],
         ..Startup::default()
     };
     let (mut editor, _) = started(with_detect(DetectMode::Always, false), startup);
-    let _ = state_loaded(&mut editor, Vec::new());
+    let effects = state_loaded(&mut editor, Vec::new());
+    assert_eq!(finds(&effects), None, "{effects:?}");
     let _ = no_project_config(&mut editor);
-    let _ = found(&mut editor, APP, one_config());
     assert!(
         editor
             .prompt()
@@ -570,9 +572,10 @@ fn the_offer_waits_for_container_up() {
     );
     let effects = keys(&mut editor, "t");
     assert_eq!(container_ups(&effects), [(path(APP), None)]);
+    let effects = container_up_done(&mut editor, Some("/workspaces/app"));
+    assert_eq!(finds(&effects), None, "{effects:?}");
     assert!(!asks(&editor));
-    let _ = container_up_done(&mut editor, Some("/workspaces/app"));
-    assert!(asks(&editor));
+    assert!(editor.devcontainer.is_idle());
 }
 
 #[test]
@@ -652,7 +655,7 @@ fn keys_answering_the_trust_question_do_not_count() {
     assert!(asks(&editor));
     // Starting returns at once: the folder is not trusted in this session.
     let _ = keys(&mut editor, "s");
-    assert!(question(&editor).is_some_and(|q| q.starts_with(TRUST_NOTE)));
+    assert!(question(&editor).is_some_and(|q| q.starts_with(&trust_note(&path(APP)))));
     // "Don't trust" is kept, and holds the automatic offer back (D4).
     let (mut editor, _) = started(config(), Startup::default());
     let _ = state_loaded(&mut editor, Vec::new());
@@ -776,8 +779,9 @@ fn start_refused_by_trust_returns_to_the_choices() {
         assert_eq!(
             question(&editor).as_deref(),
             Some(
-                "Starting the devcontainer needs a trusted folder.\n/home/me/app has a \
-                 devcontainer configuration: .devcontainer/devcontainer.json (\"App\")\n\
+                "Starting the devcontainer needs a trusted folder (:Trust /home/me/app asks \
+                 again).\n/home/me/app has a devcontainer configuration: \
+                 .devcontainer/devcontainer.json (\"App\")\n\
                  [D]o nothing, (S)tart devcontainer: "
             ),
             "{answer}"
@@ -788,7 +792,7 @@ fn start_refused_by_trust_returns_to_the_choices() {
         assert!(
             editor
                 .prompt()
-                .is_some_and(|p| p.message.starts_with(TRUST_NOTE))
+                .is_some_and(|p| p.message.starts_with(&trust_note(&path(APP))))
         );
     }
 }
@@ -1251,9 +1255,321 @@ fn the_offer_holds_a_project_in_every_state_but_idle_and_detecting() {
         dir: path(APP),
     });
     offer.advance(OfferState::Idle);
-    assert_eq!(offer.state, OfferState::Offered { note: false });
+    assert_eq!(offer.state, OfferState::Offered { note: None });
     offer.advance(OfferState::Starting);
     assert_eq!(offer.state, OfferState::Starting);
     offer.idle();
     assert!(offer.found.is_none());
+}
+
+// -------------------------------------------------------------------------------------------
+// Review fixes (code review of feature-devcontainer-detection).
+// -------------------------------------------------------------------------------------------
+
+/// Gives the editor an event that changes nothing, so that it looks again at what waits.
+fn poke(editor: &mut Editor) -> Vec<Effect> {
+    editor.handle(Event::Terminal(TerminalEvent::Resize {
+        width: 80,
+        height: 24,
+    }))
+}
+
+#[test]
+fn the_offer_waits_for_typed_keys_not_yet_run() {
+    // Review M-1: typed keys left in the typeahead when a slice of it ran out of time are
+    // keys typed before the question, as much as macro keys are.
+    let mut editor = detecting();
+    editor.typeahead.push_typed(KeyInput::char('l'));
+    let _ = found(&mut editor, APP, one_config());
+    assert!(!asks(&editor));
+    let _ = editor.handle(Event::Timer(TYPEAHEAD_TIMER));
+    assert!(editor.typeahead.is_empty());
+    assert!(asks(&editor));
+    // The automatic offer: the key ran, so the offer is a message.
+    let (mut editor, _) = started(config(), Startup::default());
+    let _ = state_loaded(&mut editor, Vec::new());
+    let _ = no_project_config(&mut editor);
+    editor.typeahead.push_typed(KeyInput::char('l'));
+    let _ = found(&mut editor, APP, one_config());
+    assert!(!asks(&editor));
+    let _ = editor.handle(Event::Timer(TYPEAHEAD_TIMER));
+    assert!(!asks(&editor));
+    assert!(message(&editor).contains(":Container detect offers to start it"));
+}
+
+#[test]
+fn the_offer_waits_for_a_command_under_way() {
+    // Review M-1: a `:g`, `:normal`, or `:cdo` that waits stays in Normal mode.
+    let mut editor = detecting();
+    editor.normal_depth = 1;
+    let _ = found(&mut editor, APP, one_config());
+    assert!(!asks(&editor));
+    editor.normal_depth = 0;
+    let _ = poke(&mut editor);
+    assert!(asks(&editor));
+}
+
+#[test]
+fn the_offer_waits_for_agent_questions() {
+    // Review M-1: agent questions come first, whatever order the editor looks in.
+    use super::super::agent::Question;
+    use crate::core::agent::protocol::{Place, RequestId, SessionId};
+    let mut editor = detecting();
+    editor.agents.questions.push_back(Question::Read {
+        session: SessionId(1),
+        id: RequestId::Number(1),
+        path: path("/home/me/app/README.md"),
+        place: Place::Inside,
+        line: None,
+        limit: None,
+    });
+    let _ = found(&mut editor, APP, one_config());
+    assert!(!asks(&editor));
+    // The question of a session that is gone is dropped; then the offer asks.
+    assert!(!editor.agent_questions_waiting());
+    let _ = poke(&mut editor);
+    assert!(asks(&editor));
+}
+
+#[test]
+fn the_offer_waits_for_trust_to_show_a_changed_configuration() {
+    // Review M-1: `:Trust` waits for the approved copy of a changed project configuration
+    // before it shows the changes and asks; the offer does not ask in between.
+    let (mut editor, _) = started(with_detect(DetectMode::Never, false), Startup::default());
+    let mut approved = decision(APP, TrustDecision::Trusted);
+    approved.config_hash = Some("old".to_owned());
+    let _ = state_loaded(&mut editor, vec![approved]);
+    let project = crate::core::trust::ProjectConfigFile {
+        root: path(APP),
+        path: path("/home/me/app/.guru/config.toml"),
+        text: "[editor]\n".to_owned(),
+        hash: "new".to_owned(),
+        commands: Vec::new(),
+    };
+    let _ = editor.handle(Event::Service(ServiceMessage::ProjectConfigFound(Some(
+        Box::new(project),
+    ))));
+    let _ = keys(&mut editor, ":Container detect<CR>");
+    let effects = keys(&mut editor, ":Trust<CR>");
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::ReadApprovedConfig { .. })),
+        "{effects:?}"
+    );
+    let _ = found(&mut editor, APP, one_config());
+    assert!(!asks(&editor));
+    let _ = editor.handle(Event::Service(ServiceMessage::ApprovedConfigRead {
+        hash: "old".to_owned(),
+        result: Ok(Text::from("[editor]\nnumber = true\n")),
+    }));
+    assert!(!asks(&editor));
+    assert!(
+        editor
+            .prompt()
+            .is_some_and(|p| p.message.starts_with("Trust the project")),
+        "{:?}",
+        editor.prompt()
+    );
+}
+
+#[test]
+fn the_message_waits_for_an_open_view() {
+    // Review M-1: the automatic offer, turned into a message, does not replace the pager.
+    let (mut editor, _) = started(config(), Startup::default());
+    let _ = state_loaded(&mut editor, Vec::new());
+    let _ = no_project_config(&mut editor);
+    let _ = keys(&mut editor, ":set all<CR>");
+    assert!(editor.output.is_some());
+    let _ = found(&mut editor, APP, one_config());
+    assert!(!asks(&editor));
+    assert!(matches!(
+        editor.devcontainer.state,
+        OfferState::Offered { .. }
+    ));
+    assert!(!message(&editor).contains("devcontainer"));
+    let _ = keys(&mut editor, "q");
+    assert!(editor.output.is_none());
+    assert!(!asks(&editor));
+    assert!(message(&editor).contains(":Container detect offers to start it"));
+    assert!(editor.devcontainer.is_idle());
+}
+
+#[test]
+fn keys_held_while_a_file_is_read_count_as_typed() {
+    // Review M-1: keys typed while the window's file is read wait; an interrupt drops them,
+    // but they were typed.
+    for typed in ["x<C-c>", "<C-c>"] {
+        let (mut editor, effects) = started(with_detect(DetectMode::Always, false), file_startup());
+        let _ = state_loaded(&mut editor, Vec::new());
+        let _ = no_project_config(&mut editor);
+        assert!(editor.holds_input());
+        let _ = keys(&mut editor, typed);
+        assert!(editor.devcontainer.typed, "{typed}");
+        read_first_file(&mut editor, &effects);
+        let _ = found(&mut editor, APP, one_config());
+        assert!(!asks(&editor), "{typed}");
+        assert!(
+            message(&editor).contains(":Container detect offers to start it"),
+            "{typed}: {}",
+            message(&editor)
+        );
+    }
+    // A paste, too.
+    let (mut editor, _) = started(with_detect(DetectMode::Always, false), file_startup());
+    let _ = state_loaded(&mut editor, Vec::new());
+    let _ = editor.handle(Event::Terminal(TerminalEvent::Paste("text".to_owned())));
+    assert!(editor.devcontainer.typed);
+}
+
+#[test]
+fn trust_without_an_argument_asks_about_the_devcontainer_root() {
+    // Review M-3: from a folder below the project's root, or through a link, `:Trust` asks
+    // about the root, which starting the devcontainer needs trusted.
+    for (dir, project) in [
+        (
+            "/home/me/app/src",
+            project_from(
+                "/home/me/app/src",
+                &[(".devcontainer/devcontainer.json", None)],
+            ),
+        ),
+        ("/home/me/link", one_config()),
+    ] {
+        let (mut editor, _) = started(
+            EditorConfig {
+                cwd: Some(path(dir)),
+                ..config()
+            },
+            Startup::default(),
+        );
+        let _ = state_loaded(&mut editor, Vec::new());
+        let _ = no_project_config(&mut editor);
+        let _ = found(&mut editor, dir, project);
+        let _ = keys(&mut editor, "d");
+        assert!(editor.devcontainer.is_idle(), "{dir}");
+        let _ = keys(&mut editor, ":Trust<CR>");
+        assert!(
+            editor
+                .prompt()
+                .is_some_and(|p| p.message.starts_with("Trust the project /home/me/app?")),
+            "{dir}: {:?}",
+            editor.prompt()
+        );
+    }
+    // Elsewhere, `:Trust` asks about the working directory, as before.
+    let (mut editor, _) = started(config(), Startup::default());
+    let _ = state_loaded(&mut editor, Vec::new());
+    let _ = no_project_config(&mut editor);
+    let _ = found(&mut editor, APP, one_config());
+    let _ = keys(&mut editor, "d:cd /srv<CR>:Trust<CR>");
+    assert!(
+        editor
+            .prompt()
+            .is_some_and(|p| p.message.starts_with("Trust the project /srv?")),
+        "{:?}",
+        editor.prompt()
+    );
+}
+
+/// Answers "Start devcontainer" again with `:Container detect` from `dir`, whose discovery
+/// finds `project`; returns the effects of the answer.
+fn start_again(editor: &mut Editor, dir: &str, project: Box<DevcontainerProject>) -> Vec<Effect> {
+    let _ = keys(editor, ":Container detect<CR>");
+    let _ = found(editor, dir, project);
+    assert!(asks(editor), "{:?}", editor.prompt());
+    keys(editor, "s")
+}
+
+#[test]
+fn the_trust_note_leads_to_a_start() {
+    // Review M-3: whatever decision holds the start back, the command the note names takes
+    // it back, and the next start runs.
+    let sub = || {
+        project_from(
+            "/home/me/app/src",
+            &[(".devcontainer/devcontainer.json", None)],
+        )
+    };
+    // "Not now" for the root, from a folder below it: `:Trust` alone asks about the root.
+    let (mut editor, _) = started(
+        EditorConfig {
+            cwd: Some(path("/home/me/app/src")),
+            ..config()
+        },
+        Startup::default(),
+    );
+    let _ = state_loaded(&mut editor, Vec::new());
+    let _ = no_project_config(&mut editor);
+    let _ = found(&mut editor, "/home/me/app/src", sub());
+    let _ = keys(&mut editor, "sn");
+    assert!(
+        question(&editor).is_some_and(|q| q.starts_with(&trust_note(&path(APP)))),
+        "{:?}",
+        question(&editor)
+    );
+    let _ = keys(&mut editor, "d:Trust<CR>t");
+    let effects = start_again(&mut editor, "/home/me/app/src", sub());
+    assert_eq!(container_ups(&effects).len(), 1, "{effects:?}");
+    // "Don't trust" kept under the name of a link to the root: the note names the link.
+    let (mut editor, _) = started(
+        EditorConfig {
+            cwd: Some(path("/home/me/link")),
+            ..config()
+        },
+        Startup::default(),
+    );
+    let _ = state_loaded(
+        &mut editor,
+        vec![
+            decision(APP, TrustDecision::Trusted),
+            decision("/home/me/link", TrustDecision::Untrusted),
+        ],
+    );
+    let _ = no_project_config(&mut editor);
+    let effects = start_again(&mut editor, "/home/me/link", one_config());
+    assert!(container_ups(&effects).is_empty(), "{effects:?}");
+    let note = trust_note(&path("/home/me/link"));
+    assert!(question(&editor).is_some_and(|q| q.starts_with(&note)));
+    let _ = keys(&mut editor, "d:Trust /home/me/link<CR>t");
+    let effects = start_again(&mut editor, "/home/me/link", one_config());
+    assert_eq!(container_ups(&effects).len(), 1, "{effects:?}");
+    // "Not now" for a folder above the root, which the root's own decision cannot overrule:
+    // the note names that folder.
+    let (mut editor, _) = started(with_detect(DetectMode::Never, false), Startup::default());
+    let _ = state_loaded(&mut editor, Vec::new());
+    let _ = no_project_config(&mut editor);
+    let _ = keys(&mut editor, ":Trust /home/me<CR>n");
+    let effects = start_again(&mut editor, APP, one_config());
+    assert!(container_ups(&effects).is_empty(), "{effects:?}");
+    assert!(
+        question(&editor).is_some_and(|q| q.starts_with(&trust_note(&path("/home/me")))),
+        "{:?}",
+        question(&editor)
+    );
+    let _ = keys(&mut editor, "d:Trust /home/me<CR>t");
+    let effects = start_again(&mut editor, APP, one_config());
+    assert_eq!(container_ups(&effects).len(), 1, "{effects:?}");
+}
+
+#[test]
+fn a_tab_page_with_a_directory_of_its_own_is_not_reused() {
+    // Review L-1: `:tcd` or `:lcd` during the start makes the startup tab page the user's.
+    for command in [":tcd /home/me<CR>", ":lcd /home/me<CR>"] {
+        let mut editor = starting(one_config(), APP);
+        let _ = keys(&mut editor, command);
+        let _ = container_up_done(&mut editor, Some("/workspaces/app"));
+        assert_eq!(editor.tab_count(), 2, "{command}");
+        assert_eq!(
+            editor.current_dir(),
+            Some(&container("/workspaces/app")),
+            "{command}"
+        );
+        let _ = keys(&mut editor, "gT");
+        assert_eq!(
+            editor.current_dir(),
+            Some(&Location::local(path("/home/me"))),
+            "{command}"
+        );
+    }
 }

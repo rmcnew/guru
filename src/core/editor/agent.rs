@@ -1216,6 +1216,11 @@ impl Editor {
     // Questions.
     // ---------------------------------------------------------------------------------------
 
+    /// Whether agent questions wait to be asked.
+    pub(super) fn agent_questions_waiting(&self) -> bool {
+        !self.agents.questions.is_empty()
+    }
+
     /// Asks the next agent question, when no typed key can answer it by accident.
     pub(super) fn next_agent_question(&mut self) {
         if self.agents.questions.is_empty() || self.input.is_some() || !self.ready_for_check() {

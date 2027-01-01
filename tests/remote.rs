@@ -1241,6 +1241,7 @@ fn label(container: &str, name: &str) -> Result<String, Box<dyn Error>> {
 fn devcontainer_project(
     configs: &[(&str, &str)],
 ) -> Result<(tempfile::TempDir, PathBuf), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt;
     let project = tempfile::tempdir()?;
     let root = project.path().canonicalize()?;
     for (file, name) in configs {
@@ -1257,6 +1258,11 @@ fn devcontainer_project(
     std::fs::write(root.join("README.md"), "inside the container\n")?;
     std::fs::create_dir(root.join("src"))?;
     std::fs::write(root.join("src/main.rs"), "fn main() {}\n")?;
+    // Discovery never examines a folder everyone may write, which a folder made without a
+    // mode is under `umask 000` (review H-1).
+    for folder in [root.join("src"), root.clone()] {
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755))?;
+    }
     Ok((project, root))
 }
 
@@ -1541,6 +1547,45 @@ impl Offered {
         let location = buffer.location().ok_or("the buffer has no file")?;
         Ok(format!("{location}: {}", buffer.text().contents()))
     }
+}
+
+/// The variable that marks the child process of
+/// `the_devcontainer_fixture_is_offered_whatever_the_umask`.
+const UMASK_CHILD: &str = "GURU_TEST_UMASK_CHILD";
+
+/// The fixture of the tests below is offered whatever the umask (review H-1): the check runs
+/// again in a child process with `umask 000`, where a folder made without a mode is one
+/// everyone may write, which discovery never examines. It starts no container, so it runs in
+/// the default suite.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_devcontainer_fixture_is_offered_whatever_the_umask() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let name = "the_devcontainer_fixture_is_offered_whatever_the_umask";
+    if std::env::var_os(UMASK_CHILD).is_none() {
+        let output = Command::new("sh")
+            .args(["-c", "umask 000 && exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe()?)
+            .args([name, "--exact"])
+            .env(UMASK_CHILD, "1")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains(&format!("{name} ... ok")), "{stdout}");
+        return Ok(());
+    }
+    let probe = tempfile::tempdir()?;
+    let mode = std::fs::metadata(probe.path())?.permissions().mode();
+    assert_eq!(mode & 0o777, 0o777, "the child runs with umask 000");
+    let (_project, root) = devcontainer_project(&[(".devcontainer/devcontainer.json", "Alpine")])?;
+    let home = tempfile::tempdir()?;
+    let mut guru = Offered::start(&root.join("src"), home.path(), &root).await?;
+    let question = guru.question().await?;
+    assert!(question.contains("(\"Alpine\")"), "{question}");
+    Ok(())
 }
 
 /// A start from the offer creates a container labelled with the folder and the configuration,

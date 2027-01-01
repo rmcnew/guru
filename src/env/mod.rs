@@ -171,10 +171,17 @@ impl EnvError {
     /// Creates an error from an I/O error.
     #[must_use]
     pub fn io(op: EnvOp, path: Option<&EnvPath>, source: io::Error) -> Self {
+        // `ELOOP` has no stable `io::ErrorKind` (`FilesystemLoop` is unstable), so it is known
+        // by its number.
+        let kind = if source.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+            EnvErrorKind::SymlinkLoop
+        } else {
+            source.kind().into()
+        };
         Self {
             op,
             path: path.cloned(),
-            kind: source.kind().into(),
+            kind,
             backup: None,
             source,
         }

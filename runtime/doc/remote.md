@@ -208,28 +208,33 @@ hold:
   `/run/.containerenv` or `/.dockerenv` exists, or `container`, `REMOTE_CONTAINERS`, or
   `CODESPACES` is set.
 - Neither the project's folder nor the working directory is marked "Don't trust".
+- `+Container up` is not starting a devcontainer already.
 - A configuration is found (see below).
 
-The question waits until nothing else is going on: Normal mode, no other question (recovery
-and trust questions come first), no window drawn over the text (the picker, a popup, the
-output), and no keys pending, so that it never takes a key meant for something else. If you
-have typed or pasted anything since guru started, other than answers to questions, guru does
-not ask; it says
+The question waits until nothing else is going on: Normal mode, with no command under way
+(such as a `:g` or `:normal` that waits); no other question, asked or waiting (recovery,
+trust, and agent questions come first); no window drawn over the text (the picker, a popup,
+the output); and no keys pending or waiting to run, so that it never takes a key meant for
+something else. If you have typed or pasted anything since guru started, other than answers
+to questions, guru does not ask; it says
 `guru: {dir} has a devcontainer configuration; :Container detect offers to start it` instead,
-because `s` is also a Normal-mode command. guru looks again only at startup and with
-`:Container detect`, not after `:cd`.
+once nothing else is going on, because `s` is also a Normal-mode command. Keys typed while
+guru reads a file count, even if `CTRL-C` drops them. guru looks again only at startup and
+with `:Container detect`, not after `:cd`.
 
 **Where guru looks.** Starting at the working directory and going up, the first folder that
 holds one of these is the project:
 
 1. `.devcontainer/devcontainer.json`
 2. `.devcontainer.json`
-3. `.devcontainer/{folder}/devcontainer.json`, one level deep, by folder name (at most 32)
+3. `.devcontainer/{folder}/devcontainer.json`, one level deep, by folder name: guru looks in
+   the first 256 folders and keeps at most 32 configurations
 
 Every configuration of that folder is offered. guru reads only `name` from each, and reads at
 most 1 MiB; a file it cannot read as JSON with comments is still offered, without a name, and
 the CLI reports its errors. A configuration whose real path (through symbolic links) is outside
-the project is skipped unread, and so is anything that is not a regular file.
+the project is skipped unread, and so is anything that is not a regular file. A loop of
+symbolic links is an error, which `:Container detect` shows.
 
 A configuration can run commands on this machine once its folder is trusted, so guru looks
 only in your own folders: it goes up only through folders you own that not everyone may write,
@@ -248,7 +253,11 @@ devcontainer, once you trust the folder.
    even one that exists, and the configuration can start the container privileged or give it
    any of your files. In a folder not decided about, guru asks the trust question first; if the
    answer is not "Trust", or the folder is marked "Don't trust" or "Not now", the question
-   returns with the note `Starting the devcontainer needs a trusted folder.`
+   returns with the note `Starting the devcontainer needs a trusted folder (:Trust {folder}
+   asks again).` It names the folder whose decision holds the start back: the project's, one
+   above it, or the folder you started guru in, by its real name or by the name you gave it,
+   which may go through a symbolic link. `:Trust` without a folder asks about the project's folder, also
+   from a folder below it.
 3. guru runs `devcontainer up --workspace-folder {project} --docker-path {engine} --config
    {file}`, as `:Container up` does. The CLI looks for the container it made for this folder
    and configuration, by the labels it puts on its containers, running or stopped (VS Code
@@ -258,7 +267,8 @@ devcontainer, once you trust the folder.
    labels; they could also act as you directly.
 4. guru opens the container's workspace folder, at the folder you started guru in below the
    project, or at the workspace folder if that folder is not in the container. It opens in
-   the startup tab page if that still shows only an empty window, else in a new tab page.
+   the startup tab page if that still shows only an empty window, with no directory of its
+   own (`:tcd`, `:lcd`), else in a new tab page.
 5. If the CLI fails, its log opens in a window with `guru: :Container up failed: {reason}`
    and `:Container detect offers again`.
 

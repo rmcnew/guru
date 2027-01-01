@@ -17,6 +17,9 @@ use crate::env::{EnvError, EnvErrorKind, EnvHandle, EnvPath, FileKind};
 
 /// The most configurations collected from the subfolders of `.devcontainer`.
 const MAX_SUBFOLDER_CONFIGS: usize = 32;
+/// The most subfolders of `.devcontainer` examined, with a configuration or without: each
+/// costs the file service a lookup before anyone trusts the folder (review M-2).
+const MAX_SUBFOLDERS_EXAMINED: usize = 256;
 
 /// The folder of configurations, and the name of a configuration in it or in its subfolders.
 const DEVCONTAINER_DIR: &[u8] = b".devcontainer";
@@ -30,7 +33,7 @@ const OTHERS_WRITE: u32 = 0o002;
 /// Looks for the devcontainer project of `start`, a local directory: the nearest directory at
 /// or above it that holds `.devcontainer/devcontainer.json`, `.devcontainer.json`, or
 /// `.devcontainer/<folder>/devcontainer.json`, with every configuration it holds, in that
-/// order (the subfolders sorted by name, at most 32).
+/// order (the subfolders sorted by name: the first 256 examined, at most 32 collected).
 ///
 /// The walk begins at `start`'s canonical name and examines a directory only if `uid` owns it
 /// and not everyone may write it; it stops at the first other directory, at `home`, and at
@@ -140,6 +143,14 @@ async fn subfolder_configs(
                 %dir,
                 ignored = folders.len() - index,
                 "devcontainer discovery keeps {MAX_SUBFOLDER_CONFIGS} subfolder configurations"
+            );
+            break;
+        }
+        if index == MAX_SUBFOLDERS_EXAMINED {
+            tracing::warn!(
+                %dir,
+                ignored = folders.len() - index,
+                "devcontainer discovery examines {MAX_SUBFOLDERS_EXAMINED} subfolders"
             );
             break;
         }
@@ -510,11 +521,23 @@ mod tests {
         );
     }
 
+    /// Makes `dir` and its `.devcontainer` folder with a mode not everyone may write, whatever
+    /// the umask: discovery never examines a folder anyone may write (review H-1).
+    fn project_dir(dir: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let configs = dir.join(".devcontainer");
+        std::fs::create_dir_all(&configs).expect("the folders");
+        for folder in [dir, configs.as_path()] {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755))
+                .expect("the folder's mode");
+        }
+    }
+
     #[tokio::test]
     async fn a_pipe_is_skipped() {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let app = dir.path().join("app");
-        std::fs::create_dir_all(app.join(".devcontainer")).expect("the folders");
+        project_dir(&app);
         rustix::fs::mknodat(
             rustix::fs::CWD,
             app.join(".devcontainer.json"),
@@ -540,6 +563,43 @@ mod tests {
         );
     }
 
+    /// The variable that marks the child process of
+    /// `the_tests_on_this_machine_pass_whatever_the_umask`.
+    const UMASK_CHILD: &str = "GURU_TEST_UMASK_CHILD";
+
+    /// Discovery on this machine finds the tests' projects whatever the umask (review H-1):
+    /// they run again in a child process with `umask 000`, where a folder made without a mode
+    /// is one everyone may write, which discovery never examines.
+    #[test]
+    fn the_tests_on_this_machine_pass_whatever_the_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let name = "files::devcontainer::tests::the_tests_on_this_machine_pass_whatever_the_umask";
+        if std::env::var_os(UMASK_CHILD).is_some() {
+            let probe = tempfile::tempdir().expect("a temporary directory");
+            let mode = std::fs::metadata(probe.path())
+                .expect("its mode")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o777, "the child runs with umask 000");
+            a_pipe_is_skipped();
+            return;
+        }
+        let output = std::process::Command::new("sh")
+            .args(["-c", "umask 000 && exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().expect("the test binary"))
+            .args([name, "--exact"])
+            .env(UMASK_CHILD, "1")
+            .output()
+            .expect("the test binary runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains(&format!("{name} ... ok")), "{stdout}");
+    }
+
     #[tokio::test]
     async fn discovery_limits_hold() {
         let env = home_env();
@@ -558,6 +618,53 @@ mod tests {
             env.read_count(&p("/home/me/app/.devcontainer/f32/devcontainer.json")),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn discovery_examines_at_most_256_subfolders() {
+        // Folders without a configuration count too (review M-2): each costs the file
+        // service a lookup before anyone trusts the folder.
+        let env = home_env();
+        for n in 0..MAX_SUBFOLDERS_EXAMINED - 1 {
+            env.add_file(
+                &p(&format!("/home/me/app/.devcontainer/e{n:04}/README")),
+                "",
+            );
+        }
+        let last = format!(
+            "/home/me/app/.devcontainer/e{:04}/devcontainer.json",
+            MAX_SUBFOLDERS_EXAMINED - 1
+        );
+        let beyond =
+            format!("/home/me/app/.devcontainer/e{MAX_SUBFOLDERS_EXAMINED:04}/devcontainer.json");
+        env.add_file(&p(&last), "{}");
+        env.add_file(&p(&beyond), "{}");
+        let project = found(&env, "/home/me/app").await.expect("a project");
+        assert_eq!(paths(&project), [last]);
+        assert_eq!(env.read_count(&p(&beyond)), 0);
+    }
+
+    #[tokio::test]
+    async fn a_loop_of_links_is_an_error() {
+        // Review L-2: a loop is not a missing candidate, which discovery would skip.
+        let env = home_env();
+        env.add_file(&p("/home/me/app/main.rs"), "");
+        env.add_symlink(&p("/home/me/app/.devcontainer.json"), b".devcontainer.json");
+        let error = find(&env, "/home/me/app").await.expect_err("an error");
+        assert_eq!(error.kind(), EnvErrorKind::SymlinkLoop);
+        // The same on this machine.
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let app = dir.path().join("app");
+        project_dir(&app);
+        std::os::unix::fs::symlink(".devcontainer.json", app.join(".devcontainer.json"))
+            .expect("a loop");
+        let handle = EnvHandle::new(Arc::new(LocalEnv::new()));
+        let start = EnvPath::from_local(&app).expect("a local path");
+        let uid = rustix::process::geteuid().as_raw();
+        let error = find_devcontainer(&handle, &start, None, uid)
+            .await
+            .expect_err("an error");
+        assert_eq!(error.kind(), EnvErrorKind::SymlinkLoop);
     }
 
     #[tokio::test]

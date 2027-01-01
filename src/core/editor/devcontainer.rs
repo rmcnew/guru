@@ -22,19 +22,23 @@ use crate::core::buffer::BufferKind;
 use crate::core::devcontainer::{
     DetectMode, DevcontainerConfig, DevcontainerProject, workspace_in_container,
 };
-use crate::core::edit::Mode;
 use crate::core::event::{DirectoryCheck, Effect};
 use crate::core::location::{EnvId, EnvPath, Location};
 use crate::core::picker::{PickTarget, PickerItem, PickerSource};
 use crate::core::remote::ContainerUp;
 use crate::core::text::make_visible;
-use crate::core::trust::TrustDecision;
+use crate::core::trust::{TrustDecision, covers};
 
 /// What `:Container detect` and `:Container up` say while the offer's flow runs.
 pub(super) const QUESTION_OPEN: &str = "guru: the devcontainer question is already open";
 
-/// The note the question shows when it returns because the folder is not trusted.
-const TRUST_NOTE: &str = "Starting the devcontainer needs a trusted folder.";
+/// The note the question shows when it returns because `folder`, whose decision covers the
+/// project, is not trusted: it names the command that asks about that folder again (review
+/// M-3), since `:Trust` without an argument may name another folder.
+fn trust_note(folder: &EnvPath) -> String {
+    let folder = make_visible(&folder.to_string()).into_owned();
+    format!("Starting the devcontainer needs a trusted folder (:Trust {folder} asks again).")
+}
 
 /// What asked for the offer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,10 +62,11 @@ enum OfferState {
         dir: EnvPath,
     },
     /// A project was found: the question is asked once the editor is idle, first with the
-    /// note that starting needs a trusted folder if `note`.
+    /// note that starting needs a trusted folder if `note` names the folder not trusted.
     Offered {
-        /// The question returns because the folder is not trusted.
-        note: bool,
+        /// The question returns because this folder, whose decision covers the project, is
+        /// not trusted.
+        note: Option<EnvPath>,
     },
     /// The question is open.
     Asking,
@@ -99,6 +104,9 @@ pub(super) struct DevcontainerOffer {
     typed: bool,
     /// The roots answered "Do nothing" in this session.
     declined: Vec<EnvPath>,
+    /// The project discovery found last, whatever became of its offer: `:Trust` without an
+    /// argument acts on its root (review M-3).
+    known: Option<Found>,
     /// The location a started devcontainer opened and its workspace folder, until the check
     /// of the location answers (plan §5.5).
     opened: Option<(Location, Location)>,
@@ -153,7 +161,7 @@ impl DevcontainerOffer {
     /// A project was found: the question waits for the editor to be idle.
     fn offer(&mut self, found: Found) {
         self.found = Some(found);
-        self.state = OfferState::Offered { note: false };
+        self.state = OfferState::Offered { note: None };
     }
 
     /// The flow ends.
@@ -186,7 +194,11 @@ impl Editor {
             DetectMode::Always => true,
             DetectMode::Auto => !offer.with_arguments && !offer.in_container,
         };
-        if !automatic || !offer.is_idle() {
+        // A `:Container up` already under way (`+Container up`) is the devcontainer the user
+        // asked for: the offer would only ask about starting one again (review L-1).
+        let container_up =
+            self.remote.container_log.is_some() || self.remote.container_up_waiting.is_some();
+        if !automatic || !offer.is_idle() || container_up {
             return;
         }
         let Some(dir) = self.current_dir().filter(|d| d.env.is_local()).cloned() else {
@@ -268,6 +280,7 @@ impl Editor {
                     project: *project,
                     dir,
                 };
+                self.devcontainer.known = Some(found.clone());
                 // No automatic offer for a project answered "Do nothing" or marked "Don't
                 // trust", under the root's name or the working directory's (D4).
                 let root = found.project.root();
@@ -285,11 +298,17 @@ impl Editor {
     }
 
     /// Asks the offer's question if a project was found and the editor is idle (plan
-    /// §5.6.1); once the user has typed, the automatic offer is a message instead.
+    /// §5.6.1); once the user has typed, the automatic offer is a message instead. Both wait
+    /// for the editor to be idle, so that the message does not replace another view's or
+    /// question's (review M-1).
     pub(super) fn next_devcontainer_offer(&mut self) {
-        let OfferState::Offered { note } = self.devcontainer.state else {
+        let OfferState::Offered { note } = &self.devcontainer.state else {
             return;
         };
+        let note = note.clone();
+        if !self.devcontainer_question_ready() {
+            return;
+        }
         let offer = &self.devcontainer;
         if offer.origin == Origin::Auto && !offer.shown && offer.typed {
             let root = offer
@@ -303,39 +322,35 @@ impl Editor {
             ));
             return;
         }
-        if self.devcontainer_question_ready() {
-            self.ask_devcontainer(note);
-        }
+        self.ask_devcontainer(note.as_ref());
     }
 
     /// Whether nothing else is going on, so that the question cannot take a key typed for
-    /// something else (plan §5.6.1).
+    /// something else (plan §5.6.1): Normal mode with no command under way (as a reload
+    /// waits for, `ready_for_check`), no other view or question open or waiting, and no key
+    /// queued, typed ones included (review M-1).
     fn devcontainer_question_ready(&self) -> bool {
-        let views_closed = self.mode == Mode::Normal
-            && self.prompt.is_none()
+        let views_closed = self.ready_for_check()
             && self.input.is_none()
-            && self.confirm.is_none()
-            && self.output.is_none()
             && self.picker.is_none()
             && self.popup.is_none();
-        let no_keys_pending = self.parser.pending_keys().is_empty()
-            && !self.waits_for_mapping()
-            && !self.has_typeahead()
-            && !self.holds_input()
-            && self.startup_commands.is_none();
+        let no_keys_pending =
+            self.typeahead.is_empty() && !self.holds_input() && self.startup_commands.is_none();
         let no_other_question = self.remote.askpass.is_none()
             && self.remote.queued.is_empty()
             && self.remote.container_log.is_none()
             && self.remote.container_up_waiting.is_none()
             && self.remote.startup.is_none()
             && !self.trust_questions_waiting()
-            && !self.trust.project_pending;
+            && !self.trust_config_diff_waiting()
+            && !self.trust.project_pending
+            && !self.agent_questions_waiting();
         views_closed && no_keys_pending && no_other_question
     }
 
-    /// Asks the question about the project found, with the trusted-folder note first if
-    /// `note`.
-    fn ask_devcontainer(&mut self, note: bool) {
+    /// Asks the question about the project found, with the trusted-folder note about the
+    /// folder `note` first, if any.
+    fn ask_devcontainer(&mut self, note: Option<&EnvPath>) {
         let Some(found) = self.devcontainer.found() else {
             return;
         };
@@ -401,7 +416,7 @@ impl Editor {
     pub(super) fn devcontainer_picker_closed(&mut self, id: u64) {
         if self.devcontainer.state == (OfferState::ChoosingConfig { picker: id }) {
             self.devcontainer
-                .advance(OfferState::Offered { note: false });
+                .advance(OfferState::Offered { note: None });
         }
     }
 
@@ -428,7 +443,7 @@ impl Editor {
         };
         if !self.container_up_free() {
             self.devcontainer
-                .advance(OfferState::Offered { note: false });
+                .advance(OfferState::Offered { note: None });
             return;
         }
         let root = found.project.root().clone();
@@ -437,7 +452,7 @@ impl Editor {
         // counts as one about the root.
         let refused = [&root, &start, &found.dir]
             .into_iter()
-            .any(|path| self.trust_of(EnvId::Local, path) == Some(false));
+            .find_map(|path| self.refusing_folder(EnvId::Local, path));
         let request = UpRequest {
             workspace: root.clone(),
             config: Some(config.path().clone()),
@@ -446,9 +461,9 @@ impl Editor {
                 start,
             },
         };
-        if refused {
+        if let Some(folder) = refused {
             self.devcontainer
-                .advance(OfferState::Offered { note: true });
+                .advance(OfferState::Offered { note: Some(folder) });
         } else if self.trust_of(EnvId::Local, &root) == Some(true) {
             self.start_container_up(request);
         } else {
@@ -465,12 +480,18 @@ impl Editor {
     }
 
     /// The trust question the start waited for was not answered "Trust": the offer's
-    /// question returns, with the trusted-folder note.
+    /// question returns, with the trusted-folder note about the folder whose decision covers
+    /// the root (the root's own, or one above it).
     pub(super) fn devcontainer_trust_refused(&mut self) {
-        if self.devcontainer.state == OfferState::AwaitingTrust {
-            self.devcontainer
-                .advance(OfferState::Offered { note: true });
+        if self.devcontainer.state != OfferState::AwaitingTrust {
+            return;
         }
+        let Some(root) = self.devcontainer.found().map(|f| f.project.root().clone()) else {
+            return;
+        };
+        let folder = self.refusing_folder(EnvId::Local, &root).unwrap_or(root);
+        self.devcontainer
+            .advance(OfferState::Offered { note: Some(folder) });
     }
 
     /// The devcontainer started: its workspace folder opens, at the directory guru was
@@ -526,10 +547,13 @@ impl Editor {
         false
     }
 
-    /// Whether the current tab page shows only the empty buffer of startup: one window,
+    /// Whether the current tab page shows only the empty buffer of startup: one window, with
+    /// no working directory of its own nor the tab page's (`:lcd`, `:tcd`: review L-1),
     /// showing an unnamed, empty, unmodified buffer with no undo history.
     pub(super) fn startup_tab_reusable(&self) -> bool {
         self.tab.windows.is_empty()
+            && self.tab.cwd.is_none()
+            && self.window.cwd().is_none()
             && self.current_buffer().is_some_and(|buffer| {
                 buffer.kind() == BufferKind::Scratch
                     && buffer.location().is_none()
@@ -537,6 +561,16 @@ impl Editor {
                     && !buffer.is_modified()
                     && buffer.undo_tree().is_empty()
             })
+    }
+
+    /// The root of the devcontainer project discovery found last, if `place` is a local path
+    /// in it, by the root's canonical name or by the name of the working directory discovery
+    /// began in (which may go through a link): `:Trust` acts on it (review M-3).
+    pub(super) fn devcontainer_root_at(&self, place: &Location) -> Option<EnvPath> {
+        let known = self.devcontainer.known.as_ref()?;
+        let root = known.project.root();
+        let inside = covers(root, &place.path) || covers(&known.dir, &place.path);
+        (place.env.is_local() && inside).then(|| root.clone())
     }
 
     /// The check of `location` answered: if it is the subdirectory a started devcontainer
@@ -582,12 +616,12 @@ impl Editor {
 /// The question about `project`: one line about its configurations, after the
 /// trusted-folder note if `note`. Every part from outside guru is made visible first, so that
 /// a line break in a name cannot add a line.
-fn question(project: &DevcontainerProject, note: bool) -> String {
+fn question(project: &DevcontainerProject, note: Option<&EnvPath>) -> String {
     let root = project.root();
     let shown_root = make_visible(&root.to_string()).into_owned();
     let mut message = String::new();
-    if note {
-        message.push_str(TRUST_NOTE);
+    if let Some(folder) = note {
+        message.push_str(&trust_note(folder));
         message.push('\n');
     }
     match project.configs() {

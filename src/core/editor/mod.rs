@@ -931,7 +931,10 @@ impl Editor {
                     self.handle_paste(&text);
                 } else if self.holds_input() {
                     // Held like keys, so that nothing changes under a waiting command or a
-                    // file being read.
+                    // file being read; and typed, like them, even if an interrupt drops it.
+                    if self.prompt.is_none() && self.confirm.is_none() {
+                        self.devcontainer.note_typed();
+                    }
                     self.typeahead.hold_paste(text);
                 } else if self.waits_for_mapping() {
                     // The keys that wait for a mapping come first, decided by the paste.
@@ -1352,6 +1355,12 @@ impl Editor {
             return;
         }
         if self.holds_input() {
+            // A key held, even one an interrupt then drops, was typed: the automatic
+            // devcontainer offer becomes a message (review M-1). One that will answer a
+            // question does not count, as when it is not held.
+            if self.prompt.is_none() {
+                self.devcontainer.note_typed();
+            }
             if key != KeyInput::ctrl('c') {
                 self.typeahead.push_typed(key);
             } else if self.clipboard_wait.is_some() {
