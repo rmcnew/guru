@@ -106,7 +106,9 @@ on purpose, and the Vim features it does not have.
   mode is shown in the status line as well as on the command line.
 - Highlighting comes from tree-sitter grammars and themes in TOML files
   ([syntax](#)), not from Vim syntax files and color schemes; there is no `:syntax` and no
-  `:highlight`. Highlighting stops at files over the limits of [config-syntax](#).
+  `:highlight`. Highlighting stops at files over the limits of [config-syntax](#). Vim's own
+  color schemes are built in as themes, made from Vim's files ([vim-themes](#)); a scheme's
+  light version is `{name}-light`, and Vim's `default` scheme is `vim`.
 - The sign column shows marks; Vim shows no marks there.
 - In list mode without a `tab:` item in ['listchars'](#), a tab shows as `^I` followed by
   blanks to the tab's width. Vim shows `^I` alone, two columns wide.

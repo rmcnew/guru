@@ -186,7 +186,6 @@ checks every change must pass. The design is in [designs/](designs/).
 
 ## License
 
-GNU Affero General Public License v3.0; see [LICENSE](LICENSE). The themes in
-[runtime/themes/vim/](runtime/themes/vim/), made from Vim's color schemes, are distributed
-under the Vim license, as the schemes are; see
-[runtime/themes/vim/README.md](runtime/themes/vim/README.md).
+GNU Affero General Public License v3.0; see [LICENSE](LICENSE). The themes made from Vim's
+color schemes, which guru builds in, are distributed under the Vim license, as the schemes
+are; see [runtime/themes/vim/LICENSE](runtime/themes/vim/LICENSE).

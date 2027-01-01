@@ -353,8 +353,8 @@ macro_rules! built_in_themes {
             $(($name, include_str!(concat!("../../../runtime/themes/", $file))),)*
         ];
 
-        /// The files of the built-in themes, by name, for error messages.
-        const BUILT_IN_FILES: &[(&str, &str)] = &[$(($name, concat!("runtime/themes/", $file)),)*];
+        /// The file of each theme of [`BUILT_IN`], in the same order, for error messages.
+        const BUILT_IN_FILES: &[&str] = &[$(concat!("runtime/themes/", $file),)*];
     };
 }
 
@@ -488,17 +488,15 @@ impl Theme {
     /// # }
     /// ```
     pub fn built_in(name: &str, depth: ColorDepth) -> Result<Theme, ThemeError> {
-        let (name, source) =
-            BUILT_IN
-                .iter()
-                .find(|(n, _)| *n == name)
-                .ok_or_else(|| ThemeError::NotFound {
-                    name: name.to_string(),
-                })?;
-        let file = BUILT_IN_FILES
+        let found = BUILT_IN
             .iter()
-            .find(|(n, _)| n == name)
-            .map_or(*name, |(_, file)| *file);
+            .position(|(n, _)| *n == name)
+            .and_then(|i| Some((BUILT_IN.get(i)?, *BUILT_IN_FILES.get(i)?)));
+        let Some(((name, source), file)) = found else {
+            return Err(ThemeError::NotFound {
+                name: name.to_string(),
+            });
+        };
         Theme::parse(name, source, file, depth)
     }
 
@@ -934,6 +932,17 @@ mod tests {
         );
         assert_eq!(default_name(ColorDepth::Ansi16), "ansi");
         assert_eq!(default_name(ColorDepth::TrueColor), "dark");
+    }
+
+    /// Each built-in theme's file, which error messages name, is the one it is read from.
+    #[test]
+    fn built_in_theme_files_line_up_with_their_themes() {
+        assert_eq!(BUILT_IN_FILES.len(), BUILT_IN.len());
+        for ((name, _), file) in BUILT_IN.iter().zip(BUILT_IN_FILES) {
+            let own = format!("runtime/themes/{name}.toml");
+            let vim = format!("runtime/themes/vim/{name}.toml");
+            assert!(*file == own || *file == vim, "{name}: {file}");
+        }
     }
 
     /// The script that makes the Vim themes lists every group of guru's, so that a theme
