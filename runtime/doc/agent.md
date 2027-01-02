@@ -427,7 +427,7 @@ review = "always"
 | `environment` {#config-agents.environment} | A table of environment variables for it, named with letters, digits, and `_`, not starting with a digit. A preset's variables and a gateway's are kept, and the table's replace them one by one; a value may be the empty string, which the agent gets set and empty. guru passes nothing else of its own environment on to an agent: keys an agent needs go here, or where it runs. The values are never on a command line, where other users of the machine could read them: in a container they reach the agent through the container engine's environment, and on an SSH host through the standard input of the shell that starts it. |
 | `sign_in` {#config-agents.sign_in} | The program, and its arguments, that signs you in to the agent, as a list: `["copilot", "login", "--device-code"]`. It runs in the terminal, where the agent runs ([agent-sign-in](#)); `sign_in = []` removes a preset's |
 | `gateway` {#config-agents.gateway} | Where the agent's models come from: `"openrouter"` ([agent-openrouter](#)). Only an agent whose program guru can point at a gateway takes it: in this version, the Claude adapter's (`claude`, `openrouter`, and agents made from them) |
-| `model` {#config-agents.model} | The model the agent asks its gateway for, such as `"~anthropic/claude-sonnet-latest"`; only on an agent with a gateway, its own or its preset's |
+| `model` {#config-agents.model} | The model the agent asks its gateway for, such as `"~anthropic/claude-sonnet-latest"`, without control characters or spaces around it; only on an agent with a gateway, its own or its preset's |
 | `review` {#config-agents.review} | `"always"` (the default): ask about a turn's changes when it ends; `"on-demand"`: only with `gr` or `:Agent review` |
 | `confirm_commands` {#config-agents.confirm_commands} | Ask before each command (default `true`) |
 | `allow_writes` {#config-agents.allow_writes} | Allow writes in the project for the whole session without asking (default `false`); writes outside the project and to `.git/`, `.guru/`, and `.devcontainer/` are always asked about |
@@ -466,7 +466,7 @@ model = "~anthropic/claude-opus-latest"
 
 | Key | Contents |
 |-----|----------|
-| `api_key` {#config-gateways.api_key} | The key of your OpenRouter account. A configuration error about it never shows it |
+| `api_key` {#config-gateways.api_key} | The key of your OpenRouter account, without spaces or control characters. A configuration error about it is reported on its line and never shows it |
 
 `gateway = "openrouter"` gives the agent the environment variables that point its program at
 OpenRouter, with the key and the agent's `model`: for the Claude adapter,
@@ -527,7 +527,9 @@ transcripts say so: `> guru: codex #2 is also working in this project`. Nothing 
 the buffer holds what that session wrote; once you edit the buffer, or undo, it is yours.
 
 - A write of one session to a file that another session's save is writing waits for that save.
-  If the save failed, the other session's change is still unsaved, and guru asks.
+  If the save failed, the other session's change is still unsaved, and guru asks. So does a
+  write you chose over unsaved changes while that save started, and a rejected turn's file,
+  which is restored once the save ends.
 - A write over unsaved changes that are not the writing session's own asks, and says whose they
   are: `Agent codex (session 2) wrote src/args.rs, which has unsaved changes of claude #1's.`
   `[T]heirs` keeps them, and the write fails. The same holds for the buffer on this machine of a

@@ -565,7 +565,7 @@ directory keeps the credentials until the container is made again.
   - `preset` and `gateway`: plain names;
   - `sign_in`: a list of strings without NUL whose first string, the program, is not empty;
     the empty list removes a preset's command (D26);
-  - `model`: a non-empty string without control characters.
+  - `model`: a non-empty string without control characters or spaces around it.
 - `AgentsConfig::new(overrides, gateways)` builds each agent in this order:
   1. the preset named by `preset`, or the preset of the agent's name, or the defaults;
   2. the table's fields, as today;
@@ -587,9 +587,9 @@ directory keeps the credentials until the container is made again.
   whose `Debug` shows no key, as `AgentConfig`'s shows no environment values. `variables(style,
   key, model)` gives the variables for a style.
 - `config/gateways.rs` reads `[gateways.openrouter]` with `deny_unknown_fields`: `api_key`, a
-  non-empty string without control characters. Its errors name the key path and the rule, never
-  the value (`gateways.openrouter.api_key: must be a non-empty string without control
-  characters`).
+  non-empty string without spaces or control characters. Its errors are reported on the key's
+  line and name the key path and the rule, never the value (`gateways.openrouter.api_key: must
+  be a non-empty string without spaces or control characters`).
 - `config/project.rs` adds `gateways` to `RESTRICTED_SECTIONS` ("a gateway's key is the user's
   credential"), so a project's configuration cannot set it, and an approved project
   configuration keeps the user's `[gateways]`, as it keeps the user's `[agents]`.
@@ -976,6 +976,9 @@ manual check of every preset, recorded there; a code review in `code_reviews/`; 
 to `plans/completed/`.
 
 *Done when:* the six verification commands pass and the documents describe the feature as built.
+The presets are in the code before P0's terms are signed off and P1 has run: the branch is not
+merged to `main`, and no release carries it, until both are done (code review M-3,
+[`code_reviews/more-agents.md`](../code_reviews/more-agents.md)).
 
 ---
 
@@ -1127,6 +1130,7 @@ No Vim behavior changes, no `unsafe` code is needed, and no dependency is added.
 | 2027-01-01 | Revised after the plan review; [Responses to the Review](#responses-to-the-review) lists the changes |
 | 2027-01-01 | P3 done: variables reach processes on SSH hosts on the wrapper's standard input ([§6.6](#66-variables-on-ssh-hosts)), recorded as F12 in the security review |
 | 2027-01-01 | P2, P4, P5, and P6 built, with the presets as the providers document them and P1 still to run; the providers' terms recorded in [§4.5](#45-terms-for-third-party-clients-p0) for the maintainer's review; `:tab split` replaced by `CTRL-W T`, since guru has no `:tab` modifier |
+| 2027-01-01 | Fixes for the code review ([`code_reviews/more-agents.md`](../code_reviews/more-agents.md)): a write chosen over unsaved changes, and a restore, wait for another session's save of the file; keeping another session's changes says whose they are; the agent's sign-in descriptions and local names are shown visibly; `api_key` refuses spaces and `model` spaces around it; configuration errors name the key's line; review tab pages are found by session, turn, and file; P7 waits for P0 and P1 before the branch is merged |
 
 ---
 

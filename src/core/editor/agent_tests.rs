@@ -4234,3 +4234,225 @@ fn agent_sessions_lists_turns_to_review() {
         ]
     );
 }
+
+// -------------------------------------------------------------------------------------------
+// Review more-agents (code_reviews/more-agents.md).
+// -------------------------------------------------------------------------------------------
+
+#[test]
+fn taking_the_agents_write_waits_for_a_save_of_another_session_that_started_since() {
+    // M-1: answering the question wrote the buffer while session 1's save of it ran.
+    for save_succeeds in [true, false] {
+        let mut editor = with_a_failed_change_of_session_1();
+        request_of(
+            &mut editor,
+            S2,
+            5,
+            write_request("/test/a.rs", Place::Inside, "two\n"),
+        );
+        assert_eq!(choices(&editor), ["Theirs", "Agent's"]);
+        // While the question waits, session 1 writes again, and its save starts.
+        let effects = request_of(
+            &mut editor,
+            S,
+            6,
+            write_request("/test/a.rs", Place::Inside, "ONE\nMORE\n"),
+        );
+        let save = writes(&effects).first().expect("a write").clone();
+        let effects = keys(&mut editor, "a");
+        assert!(writes(&effects).is_empty(), "the write waits for the save");
+        assert!(replies(&effects).is_empty());
+        assert_eq!(buffer_text(&editor, "/test/a.rs"), "ONE\nMORE");
+        if save_succeeds {
+            let effects = written(&mut editor, &save);
+            // Nothing of session 1's is unsaved any more: the write goes on.
+            assert!(editor.prompt().is_none(), "{:?}", choices(&editor));
+            assert_eq!(buffer_text(&editor, "/test/a.rs"), "two");
+            assert_eq!(writes(&effects).len(), 1);
+        } else {
+            failed(&mut editor, &save);
+            dismiss_output(&mut editor);
+            // The change the failed save left is asked about, as a new one.
+            assert_eq!(choices(&editor), ["Theirs", "Agent's"]);
+            assert!(prompt_message(&editor).contains("claude #1's"));
+            assert_eq!(buffer_text(&editor, "/test/a.rs"), "ONE\nMORE");
+        }
+    }
+}
+
+#[test]
+fn a_restore_waits_for_a_save_of_another_session_of_the_file() {
+    // M-1: rejecting a turn put the old text into the buffer while session 2's save ran.
+    let mut editor = two_sessions();
+    prompt_in(&mut editor, S);
+    prompt_in(&mut editor, S2);
+    let effects = request_of(
+        &mut editor,
+        S,
+        4,
+        write_request("/test/a.rs", Place::Inside, "ONE\n"),
+    );
+    written(&mut editor, writes(&effects).first().expect("a write"));
+    end_turn_of(&mut editor, S, 1);
+    let effects = request_of(
+        &mut editor,
+        S2,
+        5,
+        write_request("/test/a.rs", Place::Inside, "ONE\nTWO\n"),
+    );
+    let save = writes(&effects).first().expect("a write").clone();
+    keys(&mut editor, ":Agent show 1<CR>");
+    keys(&mut editor, ":Agent reject<CR>");
+    assert_eq!(choices(&editor), ["Keep it", "Restore"]);
+    let effects = keys(&mut editor, "r");
+    assert!(
+        writes(&effects).is_empty(),
+        "the restore waits for the save"
+    );
+    assert_eq!(buffer_text(&editor, "/test/a.rs"), "ONE\nTWO");
+    let effects = written(&mut editor, &save);
+    assert_eq!(buffer_text(&editor, "/test/a.rs"), "one\ntwo");
+    assert_eq!(writes(&effects).len(), 1);
+    assert!(editor.prompt().is_none(), "{:?}", choices(&editor));
+}
+
+#[test]
+fn keeping_another_sessions_changes_says_whose_they_are() {
+    // M-1: the note said they were the user's.
+    let mut editor = with_a_failed_change_of_session_1();
+    request_of(
+        &mut editor,
+        S2,
+        5,
+        write_request("/test/a.rs", Place::Inside, "two\n"),
+    );
+    let effects = keys(&mut editor, "t");
+    let transcript = transcript_of(&editor, S2);
+    assert!(
+        transcript.contains("you kept the unsaved changes of claude #1 in /test/a.rs"),
+        "{transcript}"
+    );
+    assert!(!transcript.contains("you kept your unsaved changes"));
+    match replies(&effects).as_slice() {
+        [(RequestId::Number(5), Reply::Error(error))] => {
+            assert!(error.contains("another agent's session"), "{error}");
+        }
+        other => panic!("expected the write's refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn keeping_the_users_changes_still_says_they_are_yours() {
+    let mut editor = ready_with(AgentOverride {
+        allow_writes: Some(true),
+        ..AgentOverride::default()
+    });
+    keys(&mut editor, "<C-w>hx<C-w>l<C-w>j");
+    send_prompt(&mut editor, "go");
+    keys(&mut editor, "i");
+    request(
+        &mut editor,
+        4,
+        write_request("/test/a.rs", Place::Inside, "agent\n"),
+    );
+    assert_eq!(choices(&editor), ["Yours", "Agent's"]);
+    keys(&mut editor, "y");
+    assert!(transcript(&editor).contains("you kept your unsaved changes of /test/a.rs"));
+}
+
+#[test]
+fn an_agents_sign_in_descriptions_cannot_add_lines_to_the_question() {
+    // M-2: a line break in a description started a line that looked like another choice.
+    let mut editor = ready();
+    needs_sign_in(
+        &mut editor,
+        vec![AuthMethod {
+            description: Some("ok\n2: Safe option\u{1b}[2J\u{202e}".into()),
+            ..terminal_method()
+        }],
+    );
+    let message = prompt_message(&editor);
+    assert_eq!(message.lines().count(), 2, "{message}");
+    assert!(
+        message.contains("ok^J2: Safe option^[[2J<202e>"),
+        "{message}"
+    );
+    assert_eq!(choices(&editor), ["Later", "1 Log in"]);
+}
+
+#[test]
+fn the_question_about_a_local_buffer_shows_its_name_visibly() {
+    // M-2: the local buffer's name went into the question as it was.
+    let file = Location::local(path("/home/me/app/b\u{1b}[2Jc.rs"));
+    let mut editor = local_only(&file, "one");
+    send_prompt(&mut editor, "go");
+    keys(&mut editor, "i");
+    request(
+        &mut editor,
+        3,
+        write_request("/test/b\u{1b}[2Jc.rs", Place::Inside, "agent\n"),
+    );
+    // The write is allowed once; then the file is read in the container.
+    let effects = keys(&mut editor, "a");
+    answer_loads_from(
+        &mut editor,
+        effects,
+        &[(located("/test/b\u{1b}[2Jc.rs"), "one")],
+    );
+    assert_eq!(choices(&editor), ["Yours", "Agent's"]);
+    let message = prompt_message(&editor);
+    assert!(!message.contains('\u{1b}'), "{message:?}");
+    assert!(
+        message.contains("which is open on this machine as /home/me/app/b^[[2Jc.rs"),
+        "{message}"
+    );
+}
+
+#[test]
+fn agent_commands_without_a_session_point_to_the_picker() {
+    // L-1: they pointed to `:Agent new`, which now needs an agent.
+    let mut editor = editor_with(AgentOverride::default());
+    for command in [":Agent send<CR>", ":Agent sessions<CR>"] {
+        keys(&mut editor, command);
+        assert_eq!(
+            message_text(&editor),
+            "guru: no agent session; :Agent agents picks an agent to start",
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn files_of_one_turn_named_alike_each_get_their_review_tab_page() {
+    // L-4: a tab is shown as a space, so `a\tb.rs` and `a b.rs` have one name, and the second
+    // file's review went to the first's tab page.
+    let mut editor = two_sessions();
+    prompt_in(&mut editor, S);
+    for (id, file) in [(4, "/test/a\tb.rs"), (5, "/test/a b.rs")] {
+        let effects = request_of(
+            &mut editor,
+            S,
+            id,
+            write_request(file, Place::Inside, "new\n"),
+        );
+        let effects = answer_loads(&mut editor, effects);
+        written(&mut editor, writes(&effects).first().expect("a write"));
+    }
+    end_turn_of(&mut editor, S, 1);
+    let tabs = editor.tab_count();
+    keys(&mut editor, ":Agent show 1<CR>");
+    keys(&mut editor, ":Agent review<CR>");
+    assert_eq!(editor.tab_count(), tabs + 2);
+    let bases = |editor: &Editor| {
+        editor
+            .buffers()
+            .filter(|b| b.kind() == BufferKind::DiffBase)
+            .count()
+    };
+    assert_eq!(bases(&editor), 2);
+    // Reviewing again goes to the open tab pages.
+    keys(&mut editor, ":Agent show 1<CR>");
+    keys(&mut editor, ":Agent review<CR>");
+    assert_eq!(editor.tab_count(), tabs + 2);
+    assert_eq!(bases(&editor), 2);
+}

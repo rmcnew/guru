@@ -1438,16 +1438,13 @@ impl Editor {
                 // user's, or another session's (plan more-agents D17).
                 let asking = question.session();
                 let location = Location::new(session.env.as_env_id().clone(), path.clone());
-                let in_buffer = self.agent_buffer_of(&location).and_then(|b| {
-                    let changed = self.buffers.get(b).is_some_and(|b| b.is_modified());
-                    let owner = self.agent_owner(b);
-                    (changed && owner != Some(asking)).then_some(owner)
-                });
+                let in_buffer = self.agent_changed_buffer(&location, asking);
                 let mirror = self.agent_changed_mirror(&location, asking);
                 let local = mirror
                     .and_then(|(b, _)| self.buffers.get(b))
-                    .and_then(|b| b.location());
-                let owner = in_buffer.flatten().or(mirror.and_then(|(_, owner)| owner));
+                    .and_then(|b| b.location())
+                    .map(|l| make_visible(&l.to_string()).into_owned());
+                let owner = self.agent_keep_owner(&location, asking);
                 let whose = match owner.and_then(|o| self.agents.session(o)) {
                     Some(other) => format!("{} #{}'s", other.name(), other.id),
                     None => "yours".to_string(),
@@ -1514,8 +1511,10 @@ impl Editor {
                     let key =
                         char::from_digit(u32::try_from(i + 1).unwrap_or(9), 10).unwrap_or('9');
                     message.push_str(&format!("\n{key}: {}{kind}", make_visible(&name)));
+                    // The agent's text: a line break in it would start a line of its own
+                    // that looks like another choice (review more-agents M-2).
                     if let Some(description) = &description {
-                        message.push_str(&format!(" — {description}"));
+                        message.push_str(&format!(" — {}", make_visible(description)));
                     }
                     choices.push(PromptChoice {
                         label: format!("{key} {}", make_visible(&name)),
@@ -1687,16 +1686,31 @@ impl Editor {
                 content,
             } => {
                 if picked == 1 {
-                    self.agent_write_over(session, rid, path, content);
+                    self.agent_write_chosen(session, rid, path, content);
                 } else {
-                    self.agent_note(session, format!("you kept your unsaved changes of {path}"));
-                    self.agent_reply(
-                        session,
-                        rid,
-                        Reply::Error(
-                            "the file has unsaved changes the user kept; read it again".into(),
+                    // The changes kept are the user's, or another session's (review
+                    // more-agents M-1).
+                    let owner = self
+                        .agents
+                        .session(session)
+                        .map(|s| Location::new(s.env.as_env_id().clone(), path.clone()))
+                        .and_then(|location| self.agent_keep_owner(&location, session))
+                        .and_then(|other| self.agents.session(other))
+                        .map(|other| format!("{} #{}", other.name(), other.id));
+                    let shown = make_visible(&path.to_string()).into_owned();
+                    let (note, reply) = match owner {
+                        Some(other) => (
+                            format!("you kept the unsaved changes of {other} in {shown}"),
+                            "the file has unsaved changes of another agent's session, which \
+                             the user kept; read it again",
                         ),
-                    );
+                        None => (
+                            format!("you kept your unsaved changes of {shown}"),
+                            "the file has unsaved changes the user kept; read it again",
+                        ),
+                    };
+                    self.agent_note(session, note);
+                    self.agent_reply(session, rid, Reply::Error(reply.into()));
                 }
             }
             Question::Command {
@@ -1837,7 +1851,10 @@ impl Editor {
                 ),
             );
         }
-        self.agent_note(id, format!("signing in in the terminal: {line}"));
+        self.agent_note(
+            id,
+            format!("signing in in the terminal: {}", make_visible(&line)),
+        );
         self.start_agent_shell(line, environment, host, root, id, then);
     }
 
@@ -2247,7 +2264,7 @@ impl Editor {
         let target = self.agent_target();
         let need = |editor: &mut Self| -> Option<SessionId> {
             if target.is_none() {
-                editor.error("guru: no agent session; :Agent new starts one");
+                editor.error("guru: no agent session; :Agent agents picks an agent to start");
             }
             target
         };
@@ -2382,7 +2399,7 @@ impl Editor {
     /// `:Agent sessions`: picks a session to show.
     fn agent_sessions(&mut self) {
         if self.agents.sessions.is_empty() {
-            self.error("guru: no agent session; :Agent new starts one");
+            self.error("guru: no agent session; :Agent agents picks an agent to start");
             return;
         }
         let items: Vec<PickerItem> = self

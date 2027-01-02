@@ -43,6 +43,14 @@ struct AgentsOnly {
     agents: BTreeMap<String, Spanned<toml::Value>>,
 }
 
+/// Where each field of each agent table is, when every entry of `[agents]` is a table: an
+/// error in a field is reported on the field's line (review more-agents L-3).
+#[derive(Debug, serde::Deserialize)]
+struct AgentFields {
+    #[serde(default)]
+    agents: BTreeMap<String, BTreeMap<String, Spanned<toml::Value>>>,
+}
+
 /// Reads `[agents.<name>]`; an agent whose table is invalid is reported and ignored.
 pub(super) fn parse_agents(
     text: &str,
@@ -57,6 +65,7 @@ pub(super) fn parse_agents(
             return Vec::new();
         }
     };
+    let fields = toml::from_str::<AgentFields>(text).ok();
     let mut entries: Vec<_> = section.agents.into_iter().collect();
     entries.sort_by_key(|(_, value)| value.span().start);
     let mut agents = Vec::new();
@@ -77,12 +86,17 @@ pub(super) fn parse_agents(
         match checked {
             Ok(agent) => agents.push(agent),
             Err((key, message)) => {
+                let span = fields
+                    .as_ref()
+                    .and_then(|f| f.agents.get(&name))
+                    .and_then(|table| table.get(&key))
+                    .map_or_else(|| value.span(), Spanned::span);
                 let key = if key.is_empty() {
                     path
                 } else {
                     format!("{path}.{key}")
                 };
-                errors.push(invalid(value.span(), key, message));
+                errors.push(invalid(span, key, message));
             }
         }
     }
@@ -241,15 +255,19 @@ fn agent(name: &str, value: &toml::Value) -> Result<AgentOverride, FieldError> {
             }
         },
     };
+    // A name with spaces around it, or of spaces only, names no model (review more-agents
+    // M-4).
     let model = match table.get("model") {
         None => None,
-        Some(toml::Value::String(s)) if !s.is_empty() && !s.chars().any(char::is_control) => {
+        Some(toml::Value::String(s))
+            if !s.trim().is_empty() && s.trim() == s && !s.chars().any(char::is_control) =>
+        {
             Some(s.clone())
         }
         Some(_) => {
             return Err(fail(
                 "model",
-                "must be a non-empty string without control characters",
+                "must be a model's name, without control characters or spaces around it",
             ));
         }
     };
@@ -428,24 +446,22 @@ sign_in = "codex login"
         let (config, errors) = parse(text, "config.toml");
         let shown: Vec<String> = errors.iter().map(ToString::to_string).collect();
         assert_eq!(shown.len(), 7, "{shown:?}");
+        // Each on the line of its key (review more-agents L-3).
         let expect = [
-            ("config.toml:5:", "agents.a.gateway: unknown gateway"),
+            ("config.toml:6:", "agents.a.gateway: unknown gateway"),
             (
-                "config.toml:8:",
+                "config.toml:9:",
                 "agents.b.gateway: guru does not know how to point",
             ),
-            ("config.toml:12:", "agents.c.model: is a gateway's model"),
+            ("config.toml:13:", "agents.c.model: is a gateway's model"),
+            ("config.toml:18:", "agents.d.model: must be a model's name"),
             (
-                "config.toml:16:",
-                "agents.d.model: must be a non-empty string",
-            ),
-            (
-                "config.toml:20:",
+                "config.toml:21:",
                 "agents.e.sign_in: must be a list of strings",
             ),
             // A preset names a preset, never another agent.
-            ("config.toml:23:", "agents.f.preset: unknown preset `mine`"),
-            ("config.toml:29:", "agents.g.sign_in"),
+            ("config.toml:24:", "agents.f.preset: unknown preset `mine`"),
+            ("config.toml:30:", "agents.g.sign_in"),
         ];
         for (message, (place, text)) in shown.iter().zip(expect) {
             assert!(message.starts_with(place), "{message}");
@@ -456,6 +472,34 @@ sign_in = "codex login"
             assert!(config.agents.get(name).is_none(), "{name}");
         }
         assert!(config.agents.get("mine").is_some());
+    }
+
+    #[test]
+    fn a_model_of_spaces_or_with_spaces_around_it_is_refused() {
+        // Review more-agents M-4.
+        for model in ["   ", " ~anthropic/claude-sonnet-latest", "m\t"] {
+            let text = format!("[agents.openrouter]\nmodel = {model:?}\n");
+            let (config, errors) = parse(&text, "config.toml");
+            let [error] = errors.as_slice() else {
+                panic!("one error for {model:?}: {errors:?}");
+            };
+            let message = error.to_string();
+            assert!(
+                message.starts_with("config.toml:2:")
+                    && message.contains("agents.openrouter.model: must be a model's name"),
+                "{message}"
+            );
+            // The preset stays as it was.
+            let agent = config.agents.get("openrouter").expect("the preset");
+            assert_eq!(agent.gateway.as_ref().and_then(|g| g.model.clone()), None);
+        }
+        let text = "[agents.openrouter]\nmodel = \"vendor/a model\"\n";
+        let (_, errors) = parse(text, "config.toml");
+        assert_eq!(
+            errors,
+            [],
+            "a space inside a name is the provider's to judge"
+        );
     }
 
     #[test]

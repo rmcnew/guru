@@ -28,6 +28,21 @@ struct GatewayTables {
     gateways: BTreeMap<String, Spanned<toml::Value>>,
 }
 
+/// Where each field of each gateway table is, when every entry of `[gateways]` is a table:
+/// an error in a field is reported on the field's line (review more-agents L-3).
+#[derive(Debug, serde::Deserialize)]
+struct GatewayFields {
+    #[serde(default)]
+    gateways: BTreeMap<String, BTreeMap<String, Spanned<toml::Value>>>,
+}
+
+/// Whether `key` can be an API key: not empty, and without spaces or control characters,
+/// which no key holds and which would break the header it is sent in (review more-agents
+/// M-4).
+fn api_key(key: &str) -> bool {
+    !key.is_empty() && !key.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 /// The names of the gateways, quoted, for messages.
 fn gateway_names() -> String {
     let names: Vec<&str> = Gateway::ALL.iter().map(|g| g.name()).collect();
@@ -64,10 +79,18 @@ pub(super) fn parse_gateways(
     let Ok(GatewayTables { gateways: tables }) = toml::from_str::<GatewayTables>(text) else {
         return gateways;
     };
+    let fields = toml::from_str::<GatewayFields>(text).ok();
     let mut tables: Vec<_> = tables.into_iter().collect();
     tables.sort_by_key(|(_, value)| value.span().start);
     for (name, value) in tables {
         let span = value.span();
+        let field_span = |key: &str| {
+            fields
+                .as_ref()
+                .and_then(|f| f.gateways.get(&name))
+                .and_then(|table| table.get(key))
+                .map_or_else(|| span.clone(), Spanned::span)
+        };
         let path = format!("gateways.{name}");
         let Some(gateway) = Gateway::from_name(&name) else {
             let message = format!(
@@ -86,20 +109,18 @@ pub(super) fn parse_gateways(
                 "unknown field `{key}`, expected one of {}",
                 super::quoted_list(GATEWAY_FIELDS)
             );
-            errors.push(invalid(span, format!("{path}.{key}"), message));
+            errors.push(invalid(field_span(key), format!("{path}.{key}"), message));
             continue;
         }
         match table.get("api_key") {
             None => {}
-            Some(toml::Value::String(key))
-                if !key.is_empty() && !key.chars().any(char::is_control) =>
-            {
+            Some(toml::Value::String(key)) if api_key(key) => {
                 gateways = gateways.with_key(gateway, key);
             }
             Some(_) => errors.push(invalid(
-                span,
+                field_span("api_key"),
                 format!("{path}.api_key"),
-                "must be a non-empty string without control characters".into(),
+                "must be a non-empty string without spaces or control characters".into(),
             )),
         }
     }
@@ -130,11 +151,17 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_key_is_reported_without_its_value() {
+    fn a_bad_key_is_reported_on_its_line_without_its_value() {
+        // Review more-agents M-4: a key of spaces counted as set, and one with spaces around
+        // it was sent as it was; L-3: errors named the table's line.
         for text in [
             "[gateways.openrouter]\napi_key = \"\"\n",
             "[gateways.openrouter]\napi_key = \"sk-or-v1-se\\ncret\"\n",
             "[gateways.openrouter]\napi_key = 5\n",
+            "[gateways.openrouter]\napi_key = \"   \"\n",
+            "[gateways.openrouter]\napi_key = \" sk-or-v1-abc \"\n",
+            "[gateways.openrouter]\napi_key = \"sk-or-v1 abc\"\n",
+            "[gateways.openrouter]\napi_key = \"sk-or-v1-abc\\t\"\n",
         ] {
             let (config, errors) = parse(text, "config.toml");
             assert_eq!(config.gateways.key(Gateway::OpenRouter), None, "{text}");
@@ -144,14 +171,31 @@ mod tests {
             let message = error.to_string();
             assert!(
                 message.contains(
-                    "gateways.openrouter.api_key: must be a non-empty string without \
-                                  control characters"
+                    "gateways.openrouter.api_key: must be a non-empty string without spaces \
+                     or control characters"
                 ),
                 "{message}"
             );
-            assert!(message.starts_with("config.toml:1:"), "{message}");
+            assert!(message.starts_with("config.toml:2:"), "{message}");
             assert!(!message.contains("sk-or"), "{message}");
+            // Without a key, the agent that needs one is not started.
+            let agent = config.agents.get("openrouter").expect("the preset");
+            assert_eq!(agent.gateway.as_ref().map(|g| g.key_set), Some(false));
         }
+    }
+
+    #[test]
+    fn a_gateway_that_is_not_a_table_keeps_the_others_errors_on_their_tables() {
+        // Where a field's line cannot be known, the table's is given.
+        let text = "[gateways]\nelsewhere = 1\n\n[gateways.openrouter]\nkey = \"k\"\n";
+        let (_, errors) = parse(text, "config.toml");
+        let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(
+            messages[1].starts_with("config.toml:4:")
+                && messages[1].contains("gateways.openrouter.key: unknown field"),
+            "{messages:?}"
+        );
     }
 
     #[test]
@@ -166,7 +210,8 @@ mod tests {
             "{messages:?}"
         );
         assert!(
-            messages[1].contains("gateways.openrouter.key: unknown field `key`"),
+            messages[1].starts_with("config.toml:5:")
+                && messages[1].contains("gateways.openrouter.key: unknown field `key`"),
             "{messages:?}"
         );
         assert!(

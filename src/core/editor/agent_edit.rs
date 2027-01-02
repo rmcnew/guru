@@ -142,7 +142,9 @@ pub(super) struct AgentChange {
 pub(super) struct EditState {
     /// Changes waiting for their buffers to be read.
     waiting: Vec<(BufferId, Waiting)>,
-    /// Writes waiting for another session's save of their buffer to end.
+    /// Changes waiting for another session's save of their buffer to end (plan more-agents
+    /// D24): a write, which is checked again then, or a restore that was decided on, which
+    /// goes on.
     blocked: Vec<(BufferId, Waiting)>,
     /// Saves waiting their turn.
     saves: VecDeque<Save>,
@@ -161,6 +163,9 @@ pub(super) struct EditState {
     /// writes there: each is marked as matching the file once the last save of that file is
     /// done, and its file is not checked for changes until then.
     mirrors: Vec<Mirror>,
+    /// The review buffers, with the session, turn, and file each shows from before the turn:
+    /// a second review of one goes to its tab page (review more-agents L-4).
+    reviews: HashMap<BufferId, (SessionId, u64, Location)>,
 }
 
 /// A local buffer that follows a save through a container's bind mount.
@@ -266,6 +271,34 @@ impl Editor {
         }
     }
 
+    /// The buffer of `location`, if it has unsaved changes that are not `session`'s own, with
+    /// whose they are (`None`: the user's).
+    pub(super) fn agent_changed_buffer(
+        &self,
+        location: &Location,
+        session: SessionId,
+    ) -> Option<(BufferId, Option<SessionId>)> {
+        let buffer = self.agent_buffer_of(location)?;
+        let owner = self.agent_owner(buffer);
+        let changed =
+            self.buffers.get(buffer).is_some_and(|b| b.is_modified()) && owner != Some(session);
+        changed.then_some((buffer, owner))
+    }
+
+    /// Whose unsaved changes a write of `session` to `location` would replace: another
+    /// session's, in the file's buffer or in its local buffer, or `None`, the user's.
+    pub(super) fn agent_keep_owner(
+        &self,
+        location: &Location,
+        session: SessionId,
+    ) -> Option<SessionId> {
+        let in_buffer = self.agent_changed_buffer(location, session);
+        let mirror = self.agent_changed_mirror(location, session);
+        in_buffer
+            .and_then(|(_, owner)| owner)
+            .or(mirror.and_then(|(_, owner)| owner))
+    }
+
     /// The local buffer of `location`, a file in a container's bind mount, if it has unsaved
     /// changes that are not `session`'s own, with whose they are (`None`: the user's).
     /// Agents never write local buffers, and the text an agent save left in one is that
@@ -337,26 +370,62 @@ impl Editor {
         let blocked = std::mem::take(&mut self.agents.edits.blocked);
         let mut ready = Vec::new();
         for (b, change) in blocked {
-            let free = match &change {
-                Waiting::Write { session, .. } => !self.agent_other_save_pending(b, *session),
-                Waiting::Restore { .. } => true,
+            let session = match &change {
+                Waiting::Write { session, .. } | Waiting::Restore { session, .. } => *session,
             };
-            if b == buffer && free {
+            if b == buffer && !self.agent_other_save_pending(b, session) {
                 ready.push(change);
             } else {
                 self.agents.edits.blocked.push((b, change));
             }
         }
+        // Each waits again if a change before it started another save of the buffer.
         for change in ready {
-            if let Waiting::Write {
-                session,
-                id,
-                path,
-                content,
-            } = change
-            {
-                self.agent_write(session, id, path, content);
+            match change {
+                Waiting::Write {
+                    session,
+                    id,
+                    path,
+                    content,
+                } => self.agent_write(session, id, path, content),
+                Waiting::Restore {
+                    session,
+                    turn,
+                    location,
+                } => self.agent_restore_now(session, turn, &location),
             }
+        }
+    }
+
+    /// Carries out an agent's write that the user chose over unsaved changes in its file's
+    /// buffers. If another session's save of the file started since the question was asked,
+    /// the write waits for it to end, and is then checked again, so that a change left
+    /// unsaved by a failed save is asked about (review more-agents M-1).
+    pub(super) fn agent_write_chosen(
+        &mut self,
+        session: SessionId,
+        id: RequestId,
+        path: EnvPath,
+        content: String,
+    ) {
+        let buffer = self
+            .agents
+            .session(session)
+            .map(|s| Location::new(s.env.as_env_id().clone(), path.clone()))
+            .and_then(|location| self.agent_buffer_of(&location));
+        match buffer {
+            Some(buffer) if self.agent_other_save_pending(buffer, session) => {
+                self.agents.edits.blocked.push((
+                    buffer,
+                    Waiting::Write {
+                        session,
+                        id,
+                        path,
+                        content,
+                    },
+                ));
+            }
+            _ => self.agent_write_over(session, id, path, content),
         }
     }
 
@@ -390,7 +459,8 @@ impl Editor {
         if result.is_err() {
             // Nothing was written: the buffer keeps the text as a change, with the user's
             // own a step back in its history. It is the agent's while the buffer holds it
-            // (review agent-protection M-1); edits made since are the user's.
+            // (review agent-protection M-1); edits made since are the user's. A record of
+            // another session's is that session's to end (review more-agents L-2).
             for mirror in done {
                 let unchanged = self
                     .buffers
@@ -398,7 +468,13 @@ impl Editor {
                     .and_then(|b| b.location())
                     .and_then(|l| self.buffer_content(l))
                     .is_some_and(|text| text == mirror.text);
-                if !unchanged && !self.agent_mirror_waits(mirror.local) {
+                let its_own = self
+                    .agents
+                    .edits
+                    .agent_changed
+                    .get(&mirror.local)
+                    .is_some_and(|change| change.session == mirror.session);
+                if !unchanged && its_own && !self.agent_mirror_waits(mirror.local) {
                     self.agents.edits.agent_changed.remove(&mirror.local);
                 }
             }
@@ -496,7 +572,7 @@ impl Editor {
                     ));
                     return;
                 }
-                let theirs = (buf.is_modified() && self.agent_owner(buffer) != Some(session))
+                let theirs = self.agent_changed_buffer(&location, session).is_some()
                     || self.agent_changed_mirror(&location, session).is_some();
                 if theirs {
                     self.agents.questions.push_back(Question::Keep {
@@ -993,7 +1069,8 @@ impl Editor {
                 record.turn,
                 make_visible(&relative(&root, &file.location.path))
             );
-            if let Some(index) = self.agent_review_tab(&name) {
+            let key = (session, record.turn, file.location.clone());
+            if let Some(index) = self.agent_review_tab(&key) {
                 self.goto_tab(index);
                 continue;
             }
@@ -1006,7 +1083,14 @@ impl Editor {
             self.show_buffer(buffer, Leave::Hide, ReturnColumn::LineStart);
             let before = file.before.as_deref().unwrap_or_default();
             let before = before.strip_suffix('\n').unwrap_or(before);
-            self.open_diff_base(&name, Text::from(before));
+            if let Some(base) = self.open_diff_base(&name, Text::from(before)) {
+                let buffers = &self.buffers;
+                self.agents
+                    .edits
+                    .reviews
+                    .retain(|b, _| buffers.get(*b).is_some());
+                self.agents.edits.reviews.insert(base, key);
+            }
         }
         self.info(format!(
             "guru: turn {}: {} file(s); :Agent accept {} or :Agent reject {}",
@@ -1017,12 +1101,12 @@ impl Editor {
         ));
     }
 
-    /// The tab page that shows the review buffer `name`, if one does.
-    fn agent_review_tab(&self, name: &str) -> Option<usize> {
+    /// The tab page that shows the review buffer of `key`, a session, a turn, and a file, if
+    /// one does. Names cannot tell: two paths can be shown alike (review more-agents L-4).
+    fn agent_review_tab(&self, key: &(SessionId, u64, Location)) -> Option<usize> {
         let shows = |buffer: BufferId| {
-            self.buffers
-                .get(buffer)
-                .is_some_and(|b| b.kind() == BufferKind::DiffBase && b.display_name() == name)
+            self.agents.edits.reviews.get(&buffer) == Some(key)
+                && self.buffers.get(buffer).is_some()
         };
         let here = self
             .window_ids()
@@ -1211,11 +1295,26 @@ impl Editor {
         }
     }
 
-    /// Puts a file back as it was before the turn, or deletes it if the turn created it.
+    /// Puts a file back as it was before the turn, or deletes it if the turn created it. If
+    /// another session's save of the file runs or waits, the restore waits for it to end
+    /// (review more-agents M-1).
     fn agent_restore_now(&mut self, session: SessionId, turn: u64, location: &Location) {
         let Some(file) = self.agent_file_record(session, turn, location) else {
             return;
         };
+        if let Some(buffer) = self.agent_buffer_of(location)
+            && self.agent_other_save_pending(buffer, session)
+        {
+            self.agents.edits.blocked.push((
+                buffer,
+                Waiting::Restore {
+                    session,
+                    turn,
+                    location: location.clone(),
+                },
+            ));
+            return;
+        }
         let Some(before) = file.before else {
             let unsaved = self
                 .agent_buffer_of(location)
