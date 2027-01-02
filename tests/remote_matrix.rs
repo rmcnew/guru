@@ -13,6 +13,7 @@ use std::time::Duration;
 use guru::acp::AcpService;
 use guru::app::registry::EnvRegistry;
 use guru::core::agent::config::{AgentOverride, AgentsConfig};
+use guru::core::agent::gateway::GatewaysConfig;
 use guru::core::agent::placement::LocalDirs;
 use guru::core::buffer::BufferKind;
 use guru::core::clock::ManualClock;
@@ -173,12 +174,15 @@ impl Harness {
         );
         let config = EditorConfig {
             cwd: Some(EnvPath::new("/")?),
-            agents: AgentsConfig::new(&[AgentOverride {
-                name: "fake".into(),
-                command: Some("fake-agent".into()),
-                args: Some(vec!["acp".into()]),
-                ..AgentOverride::default()
-            }]),
+            agents: AgentsConfig::new(
+                &[AgentOverride {
+                    name: "fake".into(),
+                    command: Some("fake-agent".into()),
+                    args: Some(vec!["acp".into()]),
+                    ..AgentOverride::default()
+                }],
+                &GatewaysConfig::new(),
+            ),
             ..EditorConfig::default()
         };
         Ok(Self {

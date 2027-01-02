@@ -244,7 +244,7 @@ document; they stand unless changed during review. Items still needing a decisio
 | FR-EN-1 | Open files on SSH hosts with full feature support (LSP, Git, grep, agents run remotely). |
 | FR-EN-2 | Attach to running devcontainers; start devcontainers via the `devcontainer` CLI. |
 | **AI agents** | |
-| FR-AI-1 | Chat with ACP agents in a side pane; preset configurations for Google Antigravity and Claude. |
+| FR-AI-1 | Chat with ACP agents in a side pane; preset configurations for Google Antigravity, Claude, OpenAI Codex, GitHub Copilot CLI, Moonshot AI's Kimi Code, and Claude through OpenRouter; no default agent; several agents at once. |
 | FR-AI-2 | Agents read buffers (including unsaved changes); their edits are saved once permitted, can be reviewed in diff mode, and can be rejected, restoring buffer and disk; commands run only with permission. |
 | **Persistence** | |
 | FR-PS-1 | Persist undo history, registers, marks, last cursor positions, command and search history, and recent files. |
@@ -2026,10 +2026,35 @@ outside it, or in a protected directory (G20) before the core sees the request.
 
 | Agent | Command | Requirements | Authentication |
 |-------|---------|--------------|----------------|
-| Google Antigravity | `agy acp` | Antigravity CLI | Google account; sign in once with `agy` |
-| Claude (Anthropic) | `claude-agent-acp` | npm package `@agentclientprotocol/claude-agent-acp`, Node.js 22 or newer | Handled by the adapter (for example, an Anthropic API key) |
+| Google Antigravity (`antigravity`) | `agy acp` | Antigravity CLI | Google account; sign in once with `agy` |
+| Claude (`claude`) | `claude-agent-acp` | npm package `@agentclientprotocol/claude-agent-acp`, Node.js 22 or newer | Handled by the adapter (for example, an Anthropic API key) |
+| OpenAI Codex (`codex`) | `codex-acp`, with `NO_BROWSER=1` | npm packages `@agentclientprotocol/codex-acp` and `@openai/codex` | `codex login --device-auth` (`sign_in`), or `OPENAI_API_KEY` |
+| GitHub Copilot CLI (`copilot`) | `copilot --acp --stdio` | npm package `@github/copilot`, Node.js 22 or newer; the ACP server is a public preview | `copilot login --device-code` (`sign_in`), or `COPILOT_GITHUB_TOKEN` |
+| Moonshot AI Kimi Code (`kimi`) | `kimi acp` | npm package `@moonshot-ai/kimi-code`, Node.js 24.15 or newer | The terminal sign-in method it offers |
+| Claude through OpenRouter (`openrouter`) | `claude-agent-acp` | As Claude | `api_key` in `[gateways.openrouter]` |
 
-Any other ACP agent can be added with `[agents.<name>]` in configuration.
+Any other ACP agent can be added with `[agents.<name>]` in configuration, or started from a
+preset under a name of its own (`preset`). There is no default agent: `:Agent new` needs a name,
+and `<Leader>an` opens a picker of the agents. A preset names an installed program, never a
+command that downloads one, and starts the agent in the mode in which it asks before it acts.
+An agent whose sign-in is a program (`sign_in`) is signed in with `:Agent login`, in its
+terminal where it runs, and restarted once the program exits with status 0.
+
+OpenRouter is a gateway for agents' models, not an agent: `[gateways.openrouter]` holds its key,
+and an agent with `gateway = "openrouter"` and an optional `model` gets the environment
+variables that point its program there (for the Claude adapter, `ANTHROPIC_BASE_URL`,
+`ANTHROPIC_AUTH_TOKEN`, an empty `ANTHROPIC_API_KEY`, and the `ANTHROPIC_DEFAULT_*_MODEL`
+variables; `core::agent::gateway`). Only presets whose program guru knows how to point at a
+gateway take one.
+
+The terms of OpenAI, GitHub, Moonshot AI, and OpenRouter for third-party clients were checked
+on 2027-01-01 and recorded in the
+[more-agents plan](../../plans/more-agents_2027-01-01.md#45-terms-for-third-party-clients-p0):
+none forbids starting its agent's program from an ACP client with the user's own account.
+OpenAI's ChatGPT sign-in through another client, and whether GitHub's pre-release terms cover
+Copilot CLI's ACP server, await the maintainer's review. The presets' commands and sign-ins
+are those the providers document; checking each against the real program, in a devcontainer
+and on an SSH host, is that plan's phase P1.
 
 Antigravity's terms for third-party clients were checked on 2026-12-24 ([§26](#26-risks)):
 section 6 permits wrapping the unmodified agent "with a third-party user interface (e.g., via
@@ -2180,8 +2205,9 @@ sequenceDiagram
   The user's own changes, saved before a prompt (clean start), are formatted as `:w` formats
   them.
 - **Review.** `gr` on a turn in the transcript, or `:Agent review`, opens a tab page per file
-  in diff mode, comparing each pre-turn snapshot (a scratch buffer, `[before turn N] {file}`)
-  with the current buffer; `do` and `dp` move individual hunks.
+  in diff mode, comparing each pre-turn snapshot (a scratch buffer, `[before {agent} #{session} turn
+  N] {file}`, one for each session, turn, and file) with the current buffer; `do` and `dp`
+  move individual hunks.
 - **Accept and reject.** Accepting drops the snapshots. Rejecting restores every file the
   agent wrote in that turn, in the buffer and on disk, as one undo step per file, and deletes
   files the agent created (with their buffers), or drops them if they were never saved. A
@@ -2189,6 +2215,15 @@ sequenceDiagram
   fails keeps its snapshot, so the reject can be retried. With
   `review = "always"` (the default), guru asks for a decision when the turn ends; with
   `review = "on-demand"`, changes stay until the user reviews them.
+- **Several sessions.** Sessions of several agents may work in one project at once, and
+  nothing is locked. Each tab page's pane shows its own session. An agent's unsaved change
+  belongs to its session while the buffer is at the revision its write left; after an edit or
+  an undo it is the user's. A write over unsaved changes that are not the writing session's
+  own asks and names whose they are, the local buffer of a bind-mounted file included. A write
+  waits for another session's save of the same buffer. A write to a file that another
+  session's open turn changed is recorded in that turn, so rejecting it asks before restoring
+  and names the later session. Turns that overlap in one project are noted in both
+  transcripts, and a turn that ends out of sight gives a message.
 - **Limits.** Rejecting covers only writes made through ACP. Files changed by commands the
   agent ran (formatters, code generators) or by the agent's own tools are picked up by
   `checktime` when the command exits but are not part of the snapshot; Git shows those
@@ -2274,7 +2309,8 @@ trust the project.
 | `[syntax]` | Highlighting limits: file size, line length, parse time ([§9.3](#93-safeguards)) |
 | `[statusline]` | The status line's `left` and `right` components ([§8.3](#83-status-line-tab-line-messages)) |
 | `[language_servers.<name>]` | `command`, `args`, `environment`, `initialization_options`, `settings`, `root_markers`, `message_limit_mib`, `request_timeout_ms`; `language_servers` and `format_on_save` go in `[languages.<name>]` |
-| `[agents.<name>]` | `command`, `args`, `environment`, `review` (`"always"` or `"on-demand"`), `confirm_commands`, `allow_writes`, `message_limit_mib`, `request_timeout_ms`, `output_limit_mib`; a preset is changed field by field; user configuration only, since an agent's command runs with the user's credentials |
+| `[agents.<name>]` | `preset`, `command`, `args`, `environment` (merged key by key with a preset's and a gateway's variables), `sign_in`, `gateway`, `model`, `review` (`"always"` or `"on-demand"`), `confirm_commands`, `allow_writes`, `message_limit_mib`, `request_timeout_ms`, `output_limit_mib`; a preset is changed field by field, and a `command` of another program drops its install hint, `sign_in`, and gateway style; user configuration only, since an agent's command runs with the user's credentials |
+| `[gateways.<name>]` | `api_key` for `[gateways.openrouter]`; user configuration only, since the key is the user's credential, and never shown, not even in a configuration error |
 | `[git]` | Enable signs, blame display |
 | `[grep]`, `[make]` | The program (`program`, which sets `grepprg` or `makeprg`), the error formats in order (`error_formats`), formats of the user's own (`[[make.custom_formats]]`: `name`, `pattern`, optional `continuation`), and the output limit (`output_limit_mib`) ([§15](#15-quickfix-grep-and-make)) |
 | `[search]` | Total search-cache memory (`cache_limit`), look-ahead for matches that span lines (`lookahead`) |
@@ -2611,6 +2647,9 @@ The hex editing mode (D33) follows in a 1.x release.
 | tree-sitter grammar crates lag behind tree-sitter releases | Some languages unavailable | Pin tree-sitter to the version most grammars support; vendor grammars when needed. |
 | Agents bypass ACP file access and use their own tools | Agents may read stale disk contents or write files directly | Run agents in the project environment (D24); document that agent-side tools act on disk; review buffer changes; prefer agents that use client file access. |
 | Antigravity terms of service for third-party clients | Preset may be disallowed | Terms checked on 2026-12-24: they permit ACP clients ([§16.1](#161-model)); presets are configuration and can be changed without code changes. |
+| Terms of OpenAI, GitHub, Moonshot AI, and OpenRouter for third-party clients | A preset may be disallowed | Checked on 2027-01-01 ([§16.1](#161-model)): none forbids it; OpenAI's ChatGPT sign-in through another client and GitHub's pre-release terms await the maintainer's review. Copilot CLI's ACP server is a public preview and may change. |
+| Agents in one container share a user | One agent can read another's credentials and environment | The help says so and recommends keys limited in scope and credit; guru's own keys stay out of command lines, messages, and `Debug`. |
+| Two agents change one file | One agent's change, or the user's, is lost | An unsaved change belongs to the session that made it while the buffer holds it; another session's write asks, a write waits for another session's save of the same file, and a reject after another session's write asks before restoring ([§16.5](#165-reviewing-agent-changes)). |
 | ACP is evolving | Changes in the protocol's types | Use stable protocol v1 only; isolate ACP in the `acp` module; pin the schema crate's version in `Cargo.lock`; unknown session updates are skipped. |
 | SSH interactive authentication | Hosts needing passwords or 2FA unusable at first | Key/agent authentication first; askpass support (open question). |
 | Remote non-UTF-8 file names | Some remote files cannot be opened | Clear error; revisit with a byte-based remote path type if needed. |
@@ -2811,3 +2850,4 @@ max_file_size_mib = 4096   # default: 1024
 | 2026-12-27 | Revised D6 and NFR-8: guru supports Linux only (x86-64 and aarch64), and macOS is dropped; remote hosts can still be any POSIX system. The crate stops a build for another system with `compile_error!`; CI runs on Ubuntu only, and the release workflow builds the two Linux targets. Container bind mounts are always verified (no fallback for engines in a virtual machine, [§10.4](#104-devcontainer-environment)), the clipboard uses `arboard`'s X11 and Wayland selections ([§6.5](#65-registers-and-clipboard)), and the SSH control socket limit follows Linux's 108-byte socket paths ([§10.3](#103-ssh-environment)). |
 | 2027-01-01 | Vim's color schemes as built-in themes ([§8.4](#84-themes)): made from Vim's files by a script that has Vim load each scheme, with the schemes' GUI colors and attributes, a scheme's light version as `{name}-light`, and Vim's `default` as `vim`; distributed under the Vim license, with its text and each scheme's header. |
 | 2027-01-01 | Environment variables of a process on an SSH host reach it on the wrapper's standard input instead of as the remote shell's arguments, where other users of the host could read them ([§10.3](#103-ssh-environment), [§16.2](#162-where-agents-run); finding H-1 of the more-agents plan review). |
+| 2027-01-01 | More agents ([plan](../../plans/more-agents_2027-01-01.md)): no default agent and a picker of agents; presets for Codex, Copilot, Kimi, and Claude through OpenRouter, with `sign_in` and `:Agent login`; OpenRouter as a gateway (`[gateways.openrouter]`, `gateway`, `model`); `preset`; the terms checked ([§16.1](#161-model), [§17.2](#172-structure), [§26](#26-risks)); several agents in one project, with review tab pages named after the session ([§16.5](#165-reviewing-agent-changes)). |

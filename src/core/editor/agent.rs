@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::core::agent::config::{AgentConfig, DEFAULT_AGENT, ReviewPolicy};
+use crate::core::agent::config::{AgentConfig, ReviewPolicy};
 use crate::core::agent::placement::{Acknowledged, AgentHost, Finding, PlacementError};
 use crate::core::agent::protocol::{
     AgentCommand, AgentEvent, AgentInfo, AgentRequest, AuthMethod, PermissionKind,
@@ -40,9 +40,9 @@ use super::files::{Prompt, PromptChoice, PromptPurpose};
 use super::windows::Leave;
 
 /// The subcommands of `:Agent`, in the order completion offers them.
-pub(super) const SUBCOMMANDS: [&str; 15] = [
-    "toggle", "new", "send", "cancel", "add", "review", "accept", "reject", "mode", "sessions",
-    "show", "stop", "restart", "log", "help",
+pub(super) const SUBCOMMANDS: [&str; 17] = [
+    "toggle", "new", "agents", "send", "cancel", "add", "review", "accept", "reject", "mode",
+    "sessions", "show", "stop", "restart", "login", "log", "help",
 ];
 
 /// The narrowest and widest the pane is, in columns; it takes two fifths of the screen
@@ -68,6 +68,17 @@ pub(super) enum SessionState {
     Failed(String),
     /// The agent's process ended.
     Ended(String),
+}
+
+/// What follows a sign-in in the terminal that succeeded (plan more-agents D7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum AfterSignIn {
+    /// A terminal method chosen in the sign-in question: the service opens the session
+    /// again, as after `authenticate`.
+    Open(String),
+    /// A `sign_in` command, or `:Agent login`: the agent starts again, so that it reads the
+    /// new credentials.
+    Restart,
 }
 
 /// What is attached to the next prompt (design §16.4).
@@ -175,6 +186,16 @@ fn moot_when_gone(question: &Question) -> bool {
     matches!(question, Question::SignIn { .. } | Question::Host { .. })
 }
 
+/// What an item of the picker of agents says after the command line: the gateway the
+/// agent's models come through, and whether its key is missing.
+fn agent_gateway_label(agent: &AgentConfig) -> String {
+    match &agent.gateway {
+        Some(used) if used.key_set => format!(" via {}", used.gateway.title()),
+        Some(used) => format!(" via {} (needs api_key)", used.gateway.title()),
+        None => String::new(),
+    }
+}
+
 /// One agent session.
 #[derive(Debug)]
 pub(super) struct Session {
@@ -206,6 +227,8 @@ pub(super) struct Session {
     pub(super) terminals: HashMap<String, u64>,
     /// The turns whose writes can be reviewed.
     pub(super) turns: Vec<super::agent_edit::TurnRecord>,
+    /// The ways to sign in the agent offered when it last started, for `:Agent login`.
+    pub(super) auth_methods: Vec<AuthMethod>,
 }
 
 impl Session {
@@ -267,11 +290,13 @@ pub(super) enum Question {
         id: RequestId,
         spec: TerminalSpec,
     },
-    /// The agent needs the user to sign in.
+    /// The agent needs the user to sign in: with one of its methods, or with its `sign_in`
+    /// command, offered last.
     SignIn {
         session: SessionId,
         methods: Vec<AuthMethod>,
         command: Vec<String>,
+        sign_in: Option<Vec<String>>,
     },
     /// A turn wrote files: review, accept, or reject them (`review = "always"`).
     TurnEnded { session: SessionId, turn: u64 },
@@ -410,40 +435,37 @@ impl Editor {
     // ---------------------------------------------------------------------------------------
 
     /// The session `:Agent` commands act on: the one whose pane buffer is current, or else
-    /// the one the pane shows.
-    fn agent_target(&self) -> Option<SessionId> {
+    /// the one the current tab page's pane shows (plan more-agents D15).
+    pub(super) fn agent_target(&self) -> Option<SessionId> {
         self.agents
             .session_of_buffer(self.window.buffer())
-            .or(self.agents.shown)
+            .or(self.tab.agent_shown)
             .filter(|id| self.agents.session(*id).is_some())
     }
 
     /// Starts a session of agent `name` in the tab page's working directory, and shows it.
-    fn agent_new(&mut self, name: Option<&str>) {
-        let name = name
-            .map(str::to_string)
-            .or_else(|| {
-                self.agent_target()
-                    .and_then(|id| self.agents.session(id))
-                    .map(|s| s.config.name.clone())
-            })
-            .unwrap_or_else(|| DEFAULT_AGENT.to_string());
-        let Some(config) = self.agents.config.get(&name).cloned() else {
+    /// There is no default agent (plan more-agents D1): the user names or picks one.
+    pub(super) fn agent_new(&mut self, name: &str) {
+        let Some(config) = self.agents.config.get(name).cloned() else {
             self.error(format!(
-                "guru: no agent named {name}; agents: {}",
-                self.agents.config.names().join(", ")
+                "guru: no agent named {}; agents: {}",
+                make_visible(name),
+                self.agent_names()
             ));
             return;
         };
-        let Some(root) = self.current_dir().cloned() else {
-            self.error("guru: the working directory is not known");
+        // An agent whose gateway has no key could only fail (plan more-agents §5.4).
+        if let Some(used) = config.gateway.as_ref().filter(|g| !g.key_set) {
+            self.error(format!(
+                "guru: agent {} needs api_key in [gateways.{}]",
+                make_visible(name),
+                used.gateway
+            ));
             return;
-        };
+        }
         // Agents never run in the local environment (plan agent-protection E1): refused
         // before anything is made.
-        let Ok(host) = AgentHost::try_from(root.env.clone()) else {
-            let message = self.local_agent_message(&root);
-            self.error(message);
+        let Some((root, host)) = self.agent_root() else {
             return;
         };
         self.agents.next_session += 1;
@@ -480,6 +502,7 @@ impl Editor {
             attachments: Vec::new(),
             terminals: HashMap::new(),
             turns: Vec::new(),
+            auth_methods: Vec::new(),
         });
         self.effects
             .push(Effect::Agent(Box::new(AgentCommand::Start {
@@ -493,6 +516,73 @@ impl Editor {
                 }),
             })));
         self.agent_show(id, true);
+    }
+
+    /// The agents' names, for messages: the presets, then the agents the configuration adds.
+    fn agent_names(&self) -> String {
+        self.agents
+            .config
+            .names()
+            .iter()
+            .map(|n| make_visible(n).into_owned())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The tab page's working directory, if an agent may run there; otherwise says why not
+    /// (plan agent-protection E1).
+    fn agent_root(&mut self) -> Option<(Location, AgentHost)> {
+        let Some(root) = self.current_dir().cloned() else {
+            self.error("guru: the working directory is not known");
+            return None;
+        };
+        match AgentHost::try_from(root.env.clone()) {
+            Ok(host) => Some((root, host)),
+            Err(_) => {
+                let message = self.local_agent_message(&root);
+                self.error(message);
+                None
+            }
+        }
+    }
+
+    /// Opens the picker of agents (`:Agent agents`, `agent.new`): picking one starts it
+    /// (plan more-agents D2). A local working directory is refused first, so that the
+    /// picker is never a step towards a refusal.
+    fn agent_pick(&mut self) {
+        if self.agent_root().is_none() {
+            return;
+        }
+        let agents: Vec<Arc<AgentConfig>> = self
+            .agents
+            .config
+            .names()
+            .iter()
+            .filter_map(|n| self.agents.config.get(n).cloned())
+            .collect();
+        let names: Vec<String> = agents
+            .iter()
+            .map(|a| make_visible(&a.name).into_owned())
+            .collect();
+        let width = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+        let items: Vec<PickerItem> = agents
+            .iter()
+            .zip(names)
+            .map(|(agent, name)| {
+                let pad = width.saturating_sub(name.chars().count());
+                let mut text = format!(
+                    "{name}{}  {}",
+                    " ".repeat(pad),
+                    make_visible(&agent.command_line())
+                );
+                text.push_str(&agent_gateway_label(agent));
+                PickerItem {
+                    text,
+                    target: PickTarget::Agent(agent.name.clone()),
+                }
+            })
+            .collect();
+        self.open_items_picker(PickerSource::Agents, items);
     }
 
     /// Why an agent cannot start in the local working directory `cwd`, and what to do: when
@@ -778,6 +868,7 @@ impl Editor {
                 if let Some(session) = self.agents.session_mut(id) {
                     session.state = SessionState::Ready;
                     session.mode.clone_from(&info.current_mode);
+                    session.auth_methods.clone_from(&info.auth_methods);
                     let mut text = format!(
                         "{} is ready",
                         info.name
@@ -816,14 +907,18 @@ impl Editor {
             AgentEvent::AuthRequired {
                 methods, command, ..
             } => {
+                let mut sign_in = None;
                 if let Some(session) = self.agents.session_mut(id) {
                     session.state = SessionState::SigningIn;
+                    session.auth_methods.clone_from(&methods);
+                    sign_in.clone_from(&session.config.sign_in);
                 }
                 self.agent_note(id, "the agent needs you to sign in");
                 self.agents.questions.push_back(Question::SignIn {
                     session: id,
                     methods,
                     command,
+                    sign_in,
                 });
             }
             AgentEvent::Update { update, .. } => self.agent_update(id, *update),
@@ -981,6 +1076,12 @@ impl Editor {
         if let Err(error) = &result {
             let name = self.agent_name(id);
             self.error(format!("guru: agent {name}: {error}"));
+        } else if !self.agent_in_view(id) {
+            // Out of sight, an answer would go unnoticed (plan more-agents D18).
+            let name = self.agent_name(id);
+            self.info(format!(
+                "{name} #{id} finished turn {turn}: :Agent show {id}"
+            ));
         }
         if wrote {
             match review {
@@ -993,6 +1094,17 @@ impl Editor {
                 }
             }
         }
+    }
+
+    /// Whether a window of the current tab page shows session `id`'s transcript.
+    fn agent_in_view(&self, id: SessionId) -> bool {
+        let Some(transcript) = self.agents.session(id).map(|s| s.transcript_buffer) else {
+            return false;
+        };
+        self.window_ids().into_iter().any(|w| {
+            self.window_by_id(w)
+                .is_some_and(|w| w.buffer() == transcript)
+        })
     }
 
     /// Checks the loaded buffers of a session's environment for changes a command made
@@ -1322,35 +1434,47 @@ impl Editor {
             }
             Question::Keep { path, .. } => {
                 // The changes may be in the file's buffer on this machine only (plan
-                // agent-protection §5.10), which keeps them in its history.
+                // agent-protection §5.10), which keeps them in its history. They are the
+                // user's, or another session's (plan more-agents D17).
+                let asking = question.session();
                 let location = Location::new(session.env.as_env_id().clone(), path.clone());
-                let theirs = self.agent_buffer_of(&location).is_some_and(|b| {
-                    self.buffers.get(b).is_some_and(|b| b.is_modified())
-                        && !self.agents.edits.is_agents(b)
-                });
-                let local = self
-                    .agent_changed_mirror(&location)
-                    .and_then(|b| self.buffers.get(b))
-                    .and_then(|b| b.location());
+                let in_buffer = self.agent_changed_buffer(&location, asking);
+                let mirror = self.agent_changed_mirror(&location, asking);
+                let local = mirror
+                    .and_then(|(b, _)| self.buffers.get(b))
+                    .and_then(|b| b.location())
+                    .map(|l| make_visible(&l.to_string()).into_owned());
+                let owner = self.agent_keep_owner(&location, asking);
+                let whose = match owner.and_then(|o| self.agents.session(o)) {
+                    Some(other) => format!("{} #{}'s", other.name(), other.id),
+                    None => "yours".to_string(),
+                };
+                let (keep, back) = if owner.is_some() {
+                    ("Keep them", "them")
+                } else {
+                    ("Keep yours", "yours")
+                };
+                let path = make_visible(&path.to_string()).into_owned();
                 // Taking the agent's is one undo step in each buffer (review agent-protection
                 // L-2).
-                let message = match (theirs, local) {
+                let message = match (in_buffer.is_some(), local) {
                     (false, Some(local)) => format!(
                         "{who} wrote {path}, which is open on this machine as {local}, with \
-                         unsaved changes of yours.\nKeep yours (the agent's write fails), or \
-                         take the agent's (u in that buffer brings yours back)?"
+                         unsaved changes of {whose}.\n{keep} (the agent's write fails), or take \
+                         the agent's (u in that buffer brings {back} back)?"
                     ),
                     (true, Some(local)) => format!(
-                        "{who} wrote {path}, which has unsaved changes of yours in its buffer \
-                         and in {local} on this machine.\nKeep yours (the agent's write fails), \
-                         or take the agent's (u in each buffer brings yours back)?"
+                        "{who} wrote {path}, which has unsaved changes of {whose} in its buffer \
+                         and in {local} on this machine.\n{keep} (the agent's write fails), or \
+                         take the agent's (u in each buffer brings {back} back)?"
                     ),
                     (_, None) => format!(
-                        "{who} wrote {path}, which has unsaved changes of yours.\nKeep yours \
-                         (the agent's write fails), or take the agent's (u brings yours back)?"
+                        "{who} wrote {path}, which has unsaved changes of {whose}.\n{keep} (the \
+                         agent's write fails), or take the agent's (u brings {back} back)?"
                     ),
                 };
-                (message, vec![choice("Yours"), choice("Agent's")])
+                let first = if owner.is_some() { "Theirs" } else { "Yours" };
+                (message, vec![choice(first), choice("Agent's")])
             }
             Question::Command { spec, .. } => {
                 let message = format!(
@@ -1363,23 +1487,37 @@ impl Editor {
                     vec![choice("Refuse"), choice("Allow once"), choice("Session")],
                 )
             }
-            Question::SignIn { methods, .. } => {
+            Question::SignIn {
+                methods, sign_in, ..
+            } => {
                 let mut message = format!("{who} needs you to sign in. How?");
                 let mut choices = vec![choice("Later")];
-                for (i, method) in methods.iter().take(9).enumerate() {
+                // The agent's methods, then its `sign_in` command (plan more-agents §5.3).
+                let shown = methods.len().min(if sign_in.is_some() { 8 } else { 9 });
+                let sign_in_line = sign_in.as_ref().map(|words| words.join(" "));
+                let entries = methods
+                    .iter()
+                    .take(shown)
+                    .map(|m| {
+                        let kind = if m.terminal_args.is_some() {
+                            " (in the terminal)"
+                        } else {
+                            ""
+                        };
+                        (m.name.clone(), kind, m.description.clone())
+                    })
+                    .chain(sign_in_line.map(|line| (line, " (in the terminal)", None::<String>)));
+                for (i, (name, kind, description)) in entries.enumerate() {
                     let key =
                         char::from_digit(u32::try_from(i + 1).unwrap_or(9), 10).unwrap_or('9');
-                    let kind = if method.terminal_args.is_some() {
-                        " (in the terminal)"
-                    } else {
-                        ""
-                    };
-                    message.push_str(&format!("\n{key}: {}{kind}", method.name));
-                    if let Some(description) = &method.description {
-                        message.push_str(&format!(" — {description}"));
+                    message.push_str(&format!("\n{key}: {}{kind}", make_visible(&name)));
+                    // The agent's text: a line break in it would start a line of its own
+                    // that looks like another choice (review more-agents M-2).
+                    if let Some(description) = &description {
+                        message.push_str(&format!(" — {}", make_visible(description)));
                     }
                     choices.push(PromptChoice {
-                        label: format!("{key} {}", method.name),
+                        label: format!("{key} {}", make_visible(&name)),
                         key,
                     });
                 }
@@ -1420,13 +1558,27 @@ impl Editor {
                     ],
                 )
             }
-            Question::RestoreChanged { path, turn, .. } => (
-                format!(
-                    "{path} changed after the agent wrote it in turn {turn}. Restore the \
-                     version from before the turn anyway?"
-                ),
-                vec![choice("Keep it"), choice("Restore")],
-            ),
+            Question::RestoreChanged { path, turn, .. } => {
+                // Another session that wrote the file since, if one did (plan more-agents
+                // §5.5).
+                let later = session
+                    .turns
+                    .iter()
+                    .find(|t| t.turn == *turn)
+                    .and_then(|t| t.files.iter().find(|f| f.location.path == *path))
+                    .and_then(|f| f.later.last())
+                    .and_then(|(other, _)| self.agents.session(*other))
+                    .map(|other| format!("; {} #{} wrote it since", other.name(), other.id))
+                    .unwrap_or_default();
+                let path = make_visible(&path.to_string()).into_owned();
+                (
+                    format!(
+                        "{path} changed after the agent wrote it in turn {turn}{later}.\nRestore \
+                         the version from before the turn anyway?"
+                    ),
+                    vec![choice("Keep it"), choice("Restore")],
+                )
+            }
             Question::Host { host, findings, .. } => (
                 host_question_message(host, findings, self.screen_size().1),
                 vec![choice("Refuse"), choice("Start anyway")],
@@ -1534,16 +1686,31 @@ impl Editor {
                 content,
             } => {
                 if picked == 1 {
-                    self.agent_write_over(session, rid, path, content);
+                    self.agent_write_chosen(session, rid, path, content);
                 } else {
-                    self.agent_note(session, format!("you kept your unsaved changes of {path}"));
-                    self.agent_reply(
-                        session,
-                        rid,
-                        Reply::Error(
-                            "the file has unsaved changes the user kept; read it again".into(),
+                    // The changes kept are the user's, or another session's (review
+                    // more-agents M-1).
+                    let owner = self
+                        .agents
+                        .session(session)
+                        .map(|s| Location::new(s.env.as_env_id().clone(), path.clone()))
+                        .and_then(|location| self.agent_keep_owner(&location, session))
+                        .and_then(|other| self.agents.session(other))
+                        .map(|other| format!("{} #{}", other.name(), other.id));
+                    let shown = make_visible(&path.to_string()).into_owned();
+                    let (note, reply) = match owner {
+                        Some(other) => (
+                            format!("you kept the unsaved changes of {other} in {shown}"),
+                            "the file has unsaved changes of another agent's session, which \
+                             the user kept; read it again",
                         ),
-                    );
+                        None => (
+                            format!("you kept your unsaved changes of {shown}"),
+                            "the file has unsaved changes the user kept; read it again",
+                        ),
+                    };
+                    self.agent_note(session, note);
+                    self.agent_reply(session, rid, Reply::Error(reply.into()));
                 }
             }
             Question::Command {
@@ -1573,12 +1740,23 @@ impl Editor {
                 session,
                 methods,
                 command,
+                sign_in,
             } => {
-                let Some(method) = picked.checked_sub(1).and_then(|i| methods.get(i)) else {
-                    self.agent_note(session, "not signed in; :Agent restart asks again");
-                    return;
-                };
-                self.agent_sign_in(session, method, &command);
+                let shown = methods.len().min(if sign_in.is_some() { 8 } else { 9 });
+                let index = picked.checked_sub(1);
+                match (
+                    index.and_then(|i| methods.get(i).filter(|_| i < shown)),
+                    &sign_in,
+                ) {
+                    (Some(method), _) => self.agent_sign_in(session, method, &command),
+                    (None, Some(words)) if index == Some(shown) => {
+                        self.agent_terminal_sign_in(session, words, &[], AfterSignIn::Restart);
+                    }
+                    _ => {
+                        self.agent_note(session, "not signed in; :Agent login signs you in");
+                        return;
+                    }
+                }
             }
             Question::TurnEnded { session, turn } => match picked {
                 1 => self.agent_review(session, Some(turn)),
@@ -1619,53 +1797,142 @@ impl Editor {
                     })));
             }
             Some(args) => {
-                let Some(session) = self.agents.session(id) else {
-                    return;
-                };
-                // The values go in the command's environment, never on its command line,
-                // where others could read them. `ssh -t` can carry them only on its command
-                // line, so on an SSH host the agent's sign-in gets only the variables the
-                // agent names for it (review M8 H-5).
-                let ssh = matches!(session.env.as_env_id(), EnvId::Ssh(_));
-                let withheld = ssh && !session.config.environment.is_empty();
-                let environment: Vec<(String, String)> = session
-                    .config
-                    .environment
-                    .iter()
-                    .filter(|_| !ssh)
-                    .cloned()
-                    .chain(method.terminal_env.iter().cloned())
-                    .collect();
-                let line = command
-                    .iter()
-                    .chain(args)
-                    .map(|w| shell_word(w))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let (host, root) = (session.env.clone(), session.root.clone());
-                if withheld {
-                    let name = session.config.name.clone();
-                    self.agent_note(
-                        id,
-                        format!(
-                            "the environment of [agents.{name}] stays off the sign-in on an SSH \
-                             host, where ssh would show it to every user; set it on the host"
-                        ),
-                    );
-                }
-                self.agent_note(id, format!("signing in in the terminal: {line}"));
-                self.start_agent_shell(line, environment, host, root, id, method.id.clone());
+                let words: Vec<String> = command.iter().chain(args).cloned().collect();
+                self.agent_terminal_sign_in(
+                    id,
+                    &words,
+                    &method.terminal_env,
+                    AfterSignIn::Open(method.id.clone()),
+                );
             }
         }
     }
 
-    /// A sign-in that ran in the terminal ended: the session opens again.
-    pub(super) fn agent_signed_in(&mut self, id: SessionId, method: String) {
-        self.effects
-            .push(Effect::Agent(Box::new(AgentCommand::Authenticate {
-                session: id,
-                method,
-            })));
+    /// Runs `words`, a program that signs the user in to session `id`'s agent, with the
+    /// terminal handed over, in the agent's environment and project root, with the agent's
+    /// variables and `extra`; `then` says what follows if it succeeds.
+    fn agent_terminal_sign_in(
+        &mut self,
+        id: SessionId,
+        words: &[String],
+        extra: &[(String, String)],
+        then: AfterSignIn,
+    ) {
+        let Some(session) = self.agents.session(id) else {
+            return;
+        };
+        // The values go in the command's environment, never on its command line, where
+        // others could read them. `ssh -t` can carry them only on its command line, so on an
+        // SSH host the agent's sign-in gets only the variables the agent names for it (review
+        // M8 H-5).
+        let ssh = matches!(session.env.as_env_id(), EnvId::Ssh(_));
+        let withheld = ssh && !session.config.environment.is_empty();
+        let environment: Vec<(String, String)> = session
+            .config
+            .environment
+            .iter()
+            .filter(|_| !ssh)
+            .cloned()
+            .chain(extra.iter().cloned())
+            .collect();
+        let line = words
+            .iter()
+            .map(|w| shell_word(w))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (host, root) = (session.env.clone(), session.root.clone());
+        if withheld {
+            let name = session.config.name.clone();
+            self.agent_note(
+                id,
+                format!(
+                    "the environment of [agents.{name}] stays off the sign-in on an SSH host, \
+                     where ssh would show it to every user; set it on the host"
+                ),
+            );
+        }
+        self.agent_note(
+            id,
+            format!("signing in in the terminal: {}", make_visible(&line)),
+        );
+        self.start_agent_shell(line, environment, host, root, id, then);
+    }
+
+    /// `:Agent login`: signs in to the session's agent with its terminal method, or else its
+    /// `sign_in` command, and starts the agent again once that succeeds (plan more-agents
+    /// §5.3).
+    fn agent_login(&mut self, id: SessionId) {
+        let Some(session) = self.agents.session(id) else {
+            return;
+        };
+        match session.state {
+            SessionState::Starting => {
+                self.error("guru: the agent is starting; :Agent login waits until it has started");
+                return;
+            }
+            SessionState::Ready if session.turn.is_some() => {
+                self.error("guru: the agent is working; :Agent cancel stops it");
+                return;
+            }
+            _ => {}
+        }
+        if self.shell_job.is_some() {
+            self.error("guru: a shell command is already running");
+            return;
+        }
+        let name = session.config.name.clone();
+        let method = session
+            .auth_methods
+            .iter()
+            .find(|m| m.terminal_args.is_some())
+            .cloned();
+        let words: Vec<String> = match (&method, &session.config.sign_in) {
+            (Some(method), _) => std::iter::once(session.config.command.clone())
+                .chain(session.config.args.iter().cloned())
+                .chain(method.terminal_args.iter().flatten().cloned())
+                .collect(),
+            (None, Some(sign_in)) => sign_in.clone(),
+            (None, None) => {
+                let name = make_visible(&name);
+                self.error(format!(
+                    "guru: agent {name} has no sign-in program: set sign_in in [agents.{name}]"
+                ));
+                return;
+            }
+        };
+        let extra = method.map(|m| m.terminal_env).unwrap_or_default();
+        // The question that waits for a sign-in is answered by this one.
+        self.agents
+            .questions
+            .retain(|q| !(q.session() == id && matches!(q, Question::SignIn { .. })));
+        if matches!(
+            &self.prompt,
+            Some((_, PromptPurpose::Agent(q)))
+                if q.session() == id && matches!(**q, Question::SignIn { .. })
+        ) {
+            self.prompt = None;
+            self.redraw = true;
+        }
+        self.agent_terminal_sign_in(id, &words, &extra, AfterSignIn::Restart);
+        self.agent_header(id);
+    }
+
+    /// A sign-in that ran in the terminal succeeded: the session opens again, or the agent
+    /// starts again.
+    pub(super) fn agent_signed_in(&mut self, id: SessionId, then: AfterSignIn) {
+        match then {
+            AfterSignIn::Open(method) => {
+                self.effects
+                    .push(Effect::Agent(Box::new(AgentCommand::Authenticate {
+                        session: id,
+                        method,
+                    })));
+            }
+            AfterSignIn::Restart => {
+                self.agent_note(id, "signed in");
+                self.agent_restart(id);
+            }
+        }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1706,6 +1973,7 @@ impl Editor {
             return;
         };
         self.agents.shown = Some(id);
+        self.tab.agent_shown = Some(id);
         let previous = self.window_id();
         let (t_window, p_window) = self.agent_pane_windows();
         let t_window = match t_window {
@@ -1855,11 +2123,38 @@ impl Editor {
         self.next_agent_save();
     }
 
+    /// The sessions with a question waiting, the one asked first, then in the order of the
+    /// queue.
+    fn agent_sessions_asking(&self) -> Vec<SessionId> {
+        let asked = match &self.prompt {
+            Some((_, PromptPurpose::Agent(q))) => Some(q.session()),
+            _ => None,
+        };
+        let mut asking: Vec<SessionId> = asked.into_iter().collect();
+        for question in &self.agents.questions {
+            if !asking.contains(&question.session()) {
+                asking.push(question.session());
+            }
+        }
+        asking
+    }
+
+    /// Makes every session's header again, so that no tab page shows a stale one (plan
+    /// more-agents §6.4).
+    pub(super) fn agent_headers(&mut self) {
+        let ids: Vec<SessionId> = self.agents.sessions.iter().map(|s| s.id).collect();
+        for id in ids {
+            self.agent_header(id);
+        }
+    }
+
     /// Writes a session's header into its transcript's name, which the status line shows,
-    /// and its context into its prompt's.
+    /// and its context into its prompt's. After its own state, the header names the other
+    /// sessions that wait for an answer, as many as the pane's width allows.
     pub(super) fn agent_header(&mut self, id: SessionId) {
-        let asking = self.agents.questions.iter().any(|q| q.session() == id)
-            || matches!(&self.prompt, Some((_, PromptPurpose::Agent(q))) if q.session() == id);
+        let asking_sessions = self.agent_sessions_asking();
+        let asking = asking_sessions.contains(&id);
+        let width = (usize::from(self.screen_width) * 2 / 5).clamp(PANE_WIDTH.0, PANE_WIDTH.1);
         let Some(session) = self.agents.session(id) else {
             return;
         };
@@ -1869,6 +2164,16 @@ impl Editor {
             header.push_str(&format!(" [{mode}]"));
         }
         header.push_str(&format!(": {}", state_word(session, asking)));
+        for other in asking_sessions.iter().filter(|s| **s != id) {
+            let Some(other) = self.agents.session(*other) else {
+                continue;
+            };
+            let more = format!(" · {} #{} waiting for you", other.name(), other.id);
+            if header.chars().count() + more.chars().count() > width {
+                break;
+            }
+            header.push_str(&more);
+        }
         let context = if session.attachments.is_empty() {
             "Prompt (<CR> sends)".to_string()
         } else {
@@ -1880,13 +2185,18 @@ impl Editor {
             format!("Context: {}", labels.join(", "))
         };
         let (transcript, prompt) = (session.transcript_buffer, session.prompt_buffer);
-        if let Some(buf) = self.buffers.get_mut(transcript) {
-            buf.set_listing_name(&header);
+        let mut changed = false;
+        for (buffer, name) in [(transcript, &header), (prompt, &context)] {
+            if let Some(buf) = self.buffers.get_mut(buffer)
+                && buf.display_name() != *name
+            {
+                buf.set_listing_name(name);
+                changed = true;
+            }
         }
-        if let Some(buf) = self.buffers.get_mut(prompt) {
-            buf.set_listing_name(&context);
+        if changed {
+            self.redraw = true;
         }
-        self.redraw = true;
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1954,28 +2264,34 @@ impl Editor {
         let target = self.agent_target();
         let need = |editor: &mut Self| -> Option<SessionId> {
             if target.is_none() {
-                editor.error("guru: no agent session; :Agent new starts one");
+                editor.error("guru: no agent session; :Agent agents picks an agent to start");
             }
             target
         };
         match (action, rest.as_slice()) {
-            ("new", []) => self.agent_new(None),
-            ("new", [name]) => self.agent_new(Some(name)),
+            ("new", []) => {
+                let message = format!("guru: :Agent new needs an agent: {}", self.agent_names());
+                self.error(message);
+            }
+            ("new", [name]) => self.agent_new(name),
+            ("agents", []) => self.agent_pick(),
             ("toggle", []) => {
                 let (transcript, _) = self.agent_pane_windows();
+                // The tab page's session, or else the session shown last anywhere.
+                let last = self
+                    .agents
+                    .shown
+                    .filter(|id| self.agents.session(*id).is_some());
                 if transcript.is_some() {
                     self.agent_hide();
-                } else if let Some(id) = target {
+                } else if let Some(id) = target.or(last) {
                     self.agent_show(id, true);
                 } else {
-                    self.agent_new(None);
+                    self.agent_pick();
                 }
             }
             ("sessions", []) => self.agent_sessions(),
-            ("show", [n]) => match n.parse::<u64>().map(SessionId) {
-                Ok(id) if self.agents.session(id).is_some() => self.agent_show(id, true),
-                _ => self.error(format!("guru: no agent session {n}")),
-            },
+            ("show", [arg]) => self.agent_show_named(arg),
             ("send", []) => {
                 if let Some(id) = need(self) {
                     self.agent_send(id);
@@ -1994,6 +2310,11 @@ impl Editor {
             ("restart", []) => {
                 if let Some(id) = need(self) {
                     self.agent_restart(id);
+                }
+            }
+            ("login", []) => {
+                if let Some(id) = need(self) {
+                    self.agent_login(id);
                 }
             }
             ("log", []) => {
@@ -2050,25 +2371,60 @@ impl Editor {
         }
     }
 
+    /// `:Agent show {arg}`: a session number first, also when an agent is named with digits;
+    /// else the latest session of the agent of that name (plan more-agents D25).
+    fn agent_show_named(&mut self, arg: &str) {
+        let numbered = arg
+            .parse::<u64>()
+            .ok()
+            .map(SessionId)
+            .filter(|id| self.agents.session(*id).is_some());
+        let latest = || {
+            self.agents
+                .sessions
+                .iter()
+                .filter(|s| s.config.name == arg)
+                .map(|s| s.id)
+                .max_by_key(|id| id.0)
+        };
+        match numbered.or_else(latest) {
+            Some(id) => self.agent_show(id, true),
+            None if arg.parse::<u64>().is_ok() && self.agents.config.get(arg).is_none() => {
+                self.error(format!("guru: no agent session {arg}"));
+            }
+            None => self.error(format!("guru: no session of agent {}", make_visible(arg))),
+        }
+    }
+
     /// `:Agent sessions`: picks a session to show.
     fn agent_sessions(&mut self) {
         if self.agents.sessions.is_empty() {
-            self.error("guru: no agent session; :Agent new starts one");
+            self.error("guru: no agent session; :Agent agents picks an agent to start");
             return;
         }
         let items: Vec<PickerItem> = self
             .agents
             .sessions
             .iter()
-            .map(|s| PickerItem {
-                text: format!(
-                    "{}: {} ({}) in {}",
-                    s.id,
-                    s.name(),
-                    state_word(s, false),
-                    Location::new(s.env.as_env_id().clone(), s.root.clone())
-                ),
-                target: PickTarget::AgentSession(s.id.0),
+            .map(|s| {
+                let open = s.turns.iter().filter(|t| t.is_open()).count();
+                let review = match open {
+                    0 => String::new(),
+                    1 => ", 1 turn to review".to_string(),
+                    n => format!(", {n} turns to review"),
+                };
+                PickerItem {
+                    text: format!(
+                        "{}: {} ({}{review}) in {}",
+                        s.id,
+                        make_visible(s.name()),
+                        state_word(s, false),
+                        make_visible(
+                            &Location::new(s.env.as_env_id().clone(), s.root.clone()).to_string()
+                        )
+                    ),
+                    target: PickTarget::AgentSession(s.id.0),
+                }
             })
             .collect();
         self.open_items_picker(PickerSource::AgentSessions, items);
@@ -2379,7 +2735,34 @@ impl Editor {
                 blocks,
             })));
         self.agent_clear_prompt(prompt_buffer);
+        self.agent_note_overlaps(id);
         self.agent_header(id);
+    }
+
+    /// A turn of session `id` started: if another session's turn runs in the same project
+    /// (the same environment, and one root within the other), both transcripts say so.
+    /// Nothing is locked (plan more-agents D16).
+    fn agent_note_overlaps(&mut self, id: SessionId) {
+        let Some(session) = self.agents.session(id) else {
+            return;
+        };
+        let (env, root) = (session.env.clone(), session.root.clone());
+        let others: Vec<(SessionId, String)> = self
+            .agents
+            .sessions
+            .iter()
+            .filter(|s| s.id != id && s.turn.is_some() && s.env == env)
+            .filter(|s| {
+                crate::core::tree::is_within(&s.root, &root)
+                    || crate::core::tree::is_within(&root, &s.root)
+            })
+            .map(|s| (s.id, format!("{} #{}", s.name(), s.id)))
+            .collect();
+        let me = format!("{} #{}", session.name(), session.id);
+        for (other, name) in others {
+            self.agent_note(id, format!("{name} is also working in this project"));
+            self.agent_note(other, format!("{me} is also working in this project"));
+        }
     }
 
     /// Empties the prompt as one undoable change, so that `u` brings the text back.

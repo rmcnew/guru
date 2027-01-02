@@ -994,6 +994,7 @@ impl Editor {
             self.collect_shown_envs();
             self.collect_agent();
             self.next_agent_question();
+            self.agent_headers();
         }
         self.collect_journal();
         self.collect_syntax();

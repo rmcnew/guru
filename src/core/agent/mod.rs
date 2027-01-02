@@ -8,6 +8,7 @@
 //! and what the agent may do.
 
 pub mod config;
+pub mod gateway;
 pub mod placement;
 pub mod protocol;
 pub mod transcript;

@@ -1524,6 +1524,11 @@ impl Manager {
             resume_session: caps.is_some_and(|c| c.session_capabilities.resume.is_some()),
             embedded_context: caps.is_some_and(|c| c.prompt_capabilities.embedded_context),
             resumed: method != "session/new",
+            auth_methods: agent
+                .init
+                .as_ref()
+                .map(|i| convert::auth_methods(&i.auth_methods))
+                .unwrap_or_default(),
         };
         self.emit(AgentEvent::Started {
             session,
@@ -1532,7 +1537,9 @@ impl Manager {
         .await;
     }
 
-    /// Asks the core to have the user sign in, with the agent's methods.
+    /// Asks the core to have the user sign in, with the agent's methods; the core adds the
+    /// agent's `sign_in` command, so an agent that offers none but has one asks too (plan
+    /// more-agents §6.3).
     async fn need_auth(&mut self, session: SessionId, detail: Option<String>) {
         let Some(agent) = self.agents.get_mut(&session) else {
             return;
@@ -1542,10 +1549,12 @@ impl Manager {
             .as_ref()
             .map(|i| convert::auth_methods(&i.auth_methods))
             .unwrap_or_default();
-        if methods.is_empty() {
+        if methods.is_empty() && agent.config.sign_in.is_none() {
             let error = format!(
-                "the agent needs a sign-in but offers no way to sign in{}",
-                detail.map(|d| format!(": {d}")).unwrap_or_default()
+                "the agent needs a sign-in but offers no way to sign in{}; set sign_in in \
+                 [agents.{}] to the program that signs you in",
+                detail.map(|d| format!(": {d}")).unwrap_or_default(),
+                agent.config.name
             );
             self.fail_start(session, &error).await;
             return;

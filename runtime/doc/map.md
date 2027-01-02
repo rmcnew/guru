@@ -122,7 +122,7 @@ lists with the others:
 | `<Leader>hb` | [`:Git blame`](#:Git-blame) |
 | `<Leader>hd` | [`:Git diff`](#:Git-diff) |
 | `<Leader>aa` | [`:Agent toggle`](#:Agent-toggle) |
-| `<Leader>an` | [`:Agent new`](#:Agent-new) |
+| `<Leader>an` | [`:Agent agents`](#:Agent-agents): picks an agent to start |
 | `<Leader>ac` | [`:Agent add`](#:Agent-add); in Visual mode, of the selected lines |
 
 A mapping of the same keys takes the place of a default one, and `:mapclear` removes them
@@ -165,7 +165,7 @@ The sections are `normal`, `visual` (Visual and Select), `select`, `operator`, `
 | `git.blame` | [`:Git blame`](#:Git-blame) |
 | `git.diff` | [`:Git diff`](#:Git-diff) |
 | `agent.toggle` | [`:Agent toggle`](#:Agent-toggle) |
-| `agent.new` | [`:Agent new`](#:Agent-new) |
+| `agent.new` | [`:Agent agents`](#:Agent-agents): picks an agent to start |
 | `agent.add` | [`:Agent add`](#:Agent-add), of the selected lines in Visual mode |
 | `agent.send` | [`:Agent send`](#:Agent-send) |
 | `agent.cancel` | [`:Agent cancel`](#:Agent-cancel) |

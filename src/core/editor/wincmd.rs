@@ -266,6 +266,8 @@ impl Editor {
         let moved = self.window_id();
         self.adopt_location_list(current, moved);
         self.window = window;
+        // The tab page shows the agent session whose pane window moved, if one did.
+        self.tab.agent_shown = self.agents.session_of_buffer(self.window.buffer());
         self.entered_window();
         self.layout();
     }
@@ -736,6 +738,8 @@ impl Editor {
         } else {
             self.ex_edit(call);
         }
+        // The tab page shows an agent session only if its window still holds one's buffer.
+        self.tab.agent_shown = self.agents.session_of_buffer(self.window.buffer());
     }
 
     /// `:tabc[lose][!] [N]` (`:help :tabclose`).

@@ -347,6 +347,9 @@ pub struct AgentInfo {
     pub embedded_context: bool,
     /// The session continued an earlier one.
     pub resumed: bool,
+    /// The ways to sign in it offered (`authMethods` of `initialize`), for `:Agent login`
+    /// after the session has started.
+    pub auth_methods: Vec<AuthMethod>,
 }
 
 /// A way to sign in to an agent (`authMethods` of `initialize`).

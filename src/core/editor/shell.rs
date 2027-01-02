@@ -58,11 +58,11 @@ enum ShellPurpose {
     },
     /// `:w !`: the output is shown.
     Write,
-    /// An agent's sign-in in the terminal (design §16.2): the session opens again once it
-    /// has ended.
+    /// An agent's sign-in in the terminal (design §16.2): once it has succeeded, the
+    /// session opens again or the agent starts again (plan more-agents D7, D22).
     AgentAuth {
         session: crate::core::agent::protocol::SessionId,
-        method: String,
+        then: super::agent::AfterSignIn,
     },
 }
 
@@ -453,7 +453,7 @@ impl Editor {
         host: AgentHost,
         root: EnvPath,
         session: crate::core::agent::protocol::SessionId,
-        method: String,
+        then: super::agent::AfterSignIn,
     ) {
         if self.shell_job.is_some() {
             self.error("guru: a shell command is already running");
@@ -474,7 +474,7 @@ impl Editor {
         self.effects.push(Effect::RunShell(Box::new(job)));
         self.shell_job = Some(ShellWait {
             id,
-            purpose: ShellPurpose::AgentAuth { session, method },
+            purpose: ShellPurpose::AgentAuth { session, then },
             cancelled: false,
         });
         self.redraw = true;
@@ -489,13 +489,18 @@ impl Editor {
         };
         let frames = self.in_frame();
         self.redraw = true;
-        if let ShellPurpose::AgentAuth { session, .. } = &wait.purpose
-            && (wait.cancelled || result.is_err())
-        {
-            self.agent_note(
-                *session,
-                "the sign-in did not run; :Agent restart tries again",
-            );
+        if let ShellPurpose::AgentAuth { session, .. } = &wait.purpose {
+            let why = match &result {
+                _ if wait.cancelled => Some("interrupted".to_string()),
+                Err(message) => Some(message.clone()),
+                Ok(_) => None,
+            };
+            if let Some(why) = why {
+                self.agent_note(
+                    *session,
+                    format!("the sign-in did not finish ({why}); :Agent login tries again"),
+                );
+            }
         }
         match result {
             _ if wait.cancelled => self.error("Interrupted"),
@@ -560,14 +565,35 @@ impl Editor {
                 }
                 self.report_status(&outcome);
             }
-            ShellPurpose::AgentAuth { session, method } => {
+            ShellPurpose::AgentAuth { session, then } => {
                 if let Some(key) = outcome.key
                     && key.simplified() == KeyInput::ctrl('c')
                 {
                     self.typeahead.clear();
                     self.parser.reset();
                 }
-                self.agent_signed_in(session, method);
+                // Only a sign-in that succeeded opens the session or starts the agent again
+                // (plan more-agents D22): after any other, they would only ask again.
+                match (outcome.code, outcome.signal) {
+                    (Some(0), _) => self.agent_signed_in(session, then),
+                    (Some(code), _) => self.agent_note(
+                        session,
+                        format!(
+                            "the sign-in did not finish (exit status {code}); :Agent login tries \
+                             again"
+                        ),
+                    ),
+                    (None, signal) => {
+                        let how = signal.map_or_else(
+                            || "it was stopped".to_string(),
+                            |s| format!("signal {s}"),
+                        );
+                        self.agent_note(
+                            session,
+                            format!("the sign-in did not finish ({how}); :Agent login tries again"),
+                        );
+                    }
+                }
             }
             ShellPurpose::Write => {
                 let lines: Vec<String> = output_lines(&outcome.output)

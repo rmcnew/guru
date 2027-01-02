@@ -407,7 +407,7 @@ impl Editor {
             NamedAction::GitBlame => self.ex_git("blame"),
             NamedAction::GitDiff => self.ex_git("diff"),
             NamedAction::AgentToggle => self.ex_agent("toggle", None),
-            NamedAction::AgentNew => self.ex_agent("new", None),
+            NamedAction::AgentNew => self.ex_agent("agents", None),
             NamedAction::AgentAdd => {
                 // From Visual mode, the selected lines, as `:'<,'>Agent add`.
                 let range = self.visual.as_ref().map(|v| {

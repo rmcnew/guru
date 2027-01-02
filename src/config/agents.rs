@@ -8,7 +8,8 @@ use toml::Spanned;
 
 use super::ConfigError;
 use super::presentation::{Invalid, is_plain_name};
-use crate::core::agent::config::{AgentOverride, ReviewPolicy};
+use crate::core::agent::config::{AgentOverride, ReviewPolicy, check_override};
+use crate::core::agent::gateway::Gateway;
 
 /// The fields of `[agents.<name>]`.
 const AGENT_FIELDS: &[&str] = &[
@@ -21,6 +22,10 @@ const AGENT_FIELDS: &[&str] = &[
     "message_limit_mib",
     "request_timeout_ms",
     "output_limit_mib",
+    "preset",
+    "sign_in",
+    "gateway",
+    "model",
 ];
 
 /// The largest `message_limit_mib`: 1 GiB.
@@ -38,6 +43,14 @@ struct AgentsOnly {
     agents: BTreeMap<String, Spanned<toml::Value>>,
 }
 
+/// Where each field of each agent table is, when every entry of `[agents]` is a table: an
+/// error in a field is reported on the field's line (review more-agents L-3).
+#[derive(Debug, serde::Deserialize)]
+struct AgentFields {
+    #[serde(default)]
+    agents: BTreeMap<String, BTreeMap<String, Spanned<toml::Value>>>,
+}
+
 /// Reads `[agents.<name>]`; an agent whose table is invalid is reported and ignored.
 pub(super) fn parse_agents(
     text: &str,
@@ -52,6 +65,7 @@ pub(super) fn parse_agents(
             return Vec::new();
         }
     };
+    let fields = toml::from_str::<AgentFields>(text).ok();
     let mut entries: Vec<_> = section.agents.into_iter().collect();
     entries.sort_by_key(|(_, value)| value.span().start);
     let mut agents = Vec::new();
@@ -62,15 +76,27 @@ pub(super) fn parse_agents(
             errors.push(invalid(value.span(), path, message.into()));
             continue;
         }
-        match agent(&name, value.get_ref()) {
+        // What shows only on the agent the table builds: its preset, and whether it takes a
+        // gateway and a model (plan more-agents D14).
+        let checked =
+            agent(&name, value.get_ref()).and_then(|agent| match check_override(&agent) {
+                Some((key, message)) => Err((key.to_string(), message)),
+                None => Ok(agent),
+            });
+        match checked {
             Ok(agent) => agents.push(agent),
             Err((key, message)) => {
+                let span = fields
+                    .as_ref()
+                    .and_then(|f| f.agents.get(&name))
+                    .and_then(|table| table.get(&key))
+                    .map_or_else(|| value.span(), Spanned::span);
                 let key = if key.is_empty() {
                     path
                 } else {
                     format!("{path}.{key}")
                 };
-                errors.push(invalid(value.span(), key, message));
+                errors.push(invalid(span, key, message));
             }
         }
     }
@@ -185,6 +211,66 @@ fn agent(name: &str, value: &toml::Value) -> Result<AgentOverride, FieldError> {
         Some(toml::Value::String(s)) if s == "on-demand" => Some(ReviewPolicy::OnDemand),
         Some(_) => return Err(fail("review", "must be \"always\" or \"on-demand\"")),
     };
+    let preset = match table.get("preset") {
+        None => None,
+        Some(toml::Value::String(s)) if is_plain_name(s) => Some(s.clone()),
+        Some(_) => return Err(fail("preset", "must be a preset's name")),
+    };
+    let sign_in = match table.get("sign_in") {
+        None => None,
+        Some(value) => {
+            let items: Option<Vec<String>> = value.as_array().and_then(|items| {
+                items
+                    .iter()
+                    .map(|i| i.as_str().filter(|s| !s.contains('\0')).map(str::to_string))
+                    .collect()
+            });
+            match items {
+                Some(items) if items.first().is_none_or(|program| !program.is_empty()) => {
+                    Some(items)
+                }
+                _ => {
+                    return Err(fail(
+                        "sign_in",
+                        "must be a list of strings whose first, the program, is not empty, or \
+                         [] for none",
+                    ));
+                }
+            }
+        }
+    };
+    let gateway = match table.get("gateway") {
+        None => None,
+        Some(value) => match value.as_str().and_then(Gateway::from_name) {
+            Some(gateway) => Some(gateway),
+            None => {
+                let names: Vec<&str> = Gateway::ALL.iter().map(|g| g.name()).collect();
+                return Err(fail(
+                    "gateway",
+                    &format!(
+                        "unknown gateway, expected one of {}",
+                        super::quoted_list(&names)
+                    ),
+                ));
+            }
+        },
+    };
+    // A name with spaces around it, or of spaces only, names no model (review more-agents
+    // M-4).
+    let model = match table.get("model") {
+        None => None,
+        Some(toml::Value::String(s))
+            if !s.trim().is_empty() && s.trim() == s && !s.chars().any(char::is_control) =>
+        {
+            Some(s.clone())
+        }
+        Some(_) => {
+            return Err(fail(
+                "model",
+                "must be a model's name, without control characters or spaces around it",
+            ));
+        }
+    };
     let mib = |n: i64| usize::try_from(n).ok().map(|n| n << 20);
     Ok(AgentOverride {
         name: name.to_string(),
@@ -199,6 +285,10 @@ fn agent(name: &str, value: &toml::Value) -> Result<AgentOverride, FieldError> {
             .and_then(|n| u64::try_from(n).ok())
             .map(Duration::from_millis),
         output_limit: integer(table, "output_limit_mib", 1..=MAX_OUTPUT_MIB)?.and_then(mib),
+        preset,
+        sign_in,
+        gateway,
+        model,
     })
 }
 
@@ -275,6 +365,141 @@ environment = { "1A" = "x" }
         assert!(shown[5].contains("agents.g.environment"), "{shown:?}");
         assert!(config.agents.get("a").is_none());
         assert!(config.agents.get("f").is_none());
+    }
+
+    #[test]
+    fn the_new_keys_build_agents_from_presets_and_gateways() {
+        let text = r#"
+[gateways.openrouter]
+api_key = "sk-or-v1-secret"
+
+[agents.openrouter]
+model = "~anthropic/claude-sonnet-latest"
+
+[agents.claude-or]
+preset = "claude"
+gateway = "openrouter"
+
+[agents.copilot]
+sign_in = []
+
+[agents.codex]
+sign_in = ["codex", "login"]
+"#;
+        let (config, errors) = parse(text, "config.toml");
+        assert_eq!(errors, []);
+        let openrouter = config.agents.get("openrouter").expect("the preset");
+        let used = openrouter.gateway.as_ref().expect("a gateway");
+        assert_eq!(
+            used.model.as_deref(),
+            Some("~anthropic/claude-sonnet-latest")
+        );
+        assert!(used.key_set);
+        let claude_or = config.agents.get("claude-or").expect("added");
+        assert_eq!(claude_or.command, "claude-agent-acp");
+        assert!(claude_or.gateway.as_ref().is_some_and(|g| g.key_set));
+        assert_eq!(
+            config.agents.get("copilot").and_then(|a| a.sign_in.clone()),
+            None
+        );
+        assert_eq!(
+            config.agents.get("codex").and_then(|a| a.sign_in.clone()),
+            Some(vec!["codex".into(), "login".into()])
+        );
+        assert!(!format!("{:?}", config.agents).contains("sk-or-v1-secret"));
+        assert!(!format!("{:?}", config.gateways).contains("sk-or-v1-secret"));
+    }
+
+    #[test]
+    fn mistakes_in_the_new_keys_are_reported_where_they_are() {
+        let text = r#"
+[gateways.openrouter]
+api_key = "sk-or-v1-secret"
+
+[agents.a]
+gateway = "elsewhere"
+
+[agents.b]
+gateway = "openrouter"
+preset = "codex"
+
+[agents.c]
+model = "m"
+preset = "claude"
+
+[agents.d]
+preset = "openrouter"
+model = "bad\u0007model"
+
+[agents.e]
+sign_in = ["", "login"]
+
+[agents.f]
+preset = "mine"
+
+[agents.mine]
+command = "mine"
+
+[agents.g]
+sign_in = "codex login"
+"#;
+        let (config, errors) = parse(text, "config.toml");
+        let shown: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(shown.len(), 7, "{shown:?}");
+        // Each on the line of its key (review more-agents L-3).
+        let expect = [
+            ("config.toml:6:", "agents.a.gateway: unknown gateway"),
+            (
+                "config.toml:9:",
+                "agents.b.gateway: guru does not know how to point",
+            ),
+            ("config.toml:13:", "agents.c.model: is a gateway's model"),
+            ("config.toml:18:", "agents.d.model: must be a model's name"),
+            (
+                "config.toml:21:",
+                "agents.e.sign_in: must be a list of strings",
+            ),
+            // A preset names a preset, never another agent.
+            ("config.toml:24:", "agents.f.preset: unknown preset `mine`"),
+            ("config.toml:30:", "agents.g.sign_in"),
+        ];
+        for (message, (place, text)) in shown.iter().zip(expect) {
+            assert!(message.starts_with(place), "{message}");
+            assert!(message.contains(text), "{message}");
+            assert!(!message.contains("sk-or"), "{message}");
+        }
+        for name in ["a", "b", "c", "d", "e", "f", "g"] {
+            assert!(config.agents.get(name).is_none(), "{name}");
+        }
+        assert!(config.agents.get("mine").is_some());
+    }
+
+    #[test]
+    fn a_model_of_spaces_or_with_spaces_around_it_is_refused() {
+        // Review more-agents M-4.
+        for model in ["   ", " ~anthropic/claude-sonnet-latest", "m\t"] {
+            let text = format!("[agents.openrouter]\nmodel = {model:?}\n");
+            let (config, errors) = parse(&text, "config.toml");
+            let [error] = errors.as_slice() else {
+                panic!("one error for {model:?}: {errors:?}");
+            };
+            let message = error.to_string();
+            assert!(
+                message.starts_with("config.toml:2:")
+                    && message.contains("agents.openrouter.model: must be a model's name"),
+                "{message}"
+            );
+            // The preset stays as it was.
+            let agent = config.agents.get("openrouter").expect("the preset");
+            assert_eq!(agent.gateway.as_ref().and_then(|g| g.model.clone()), None);
+        }
+        let text = "[agents.openrouter]\nmodel = \"vendor/a model\"\n";
+        let (_, errors) = parse(text, "config.toml");
+        assert_eq!(
+            errors,
+            [],
+            "a space inside a name is the provider's to judge"
+        );
     }
 
     #[test]

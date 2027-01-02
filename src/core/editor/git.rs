@@ -1243,11 +1243,12 @@ impl Editor {
     }
 
     /// Splits the window to the left, shows `text` there in a new read-only buffer named
-    /// `name`, and compares it with the current buffer in diff mode.
-    pub(super) fn open_diff_base(&mut self, name: &str, text: Text) {
+    /// `name`, and compares it with the current buffer in diff mode. Returns the new buffer,
+    /// or `None` if there was no room for it.
+    pub(super) fn open_diff_base(&mut self, name: &str, text: Text) -> Option<BufferId> {
         // Both must fit in the diff, or neither is added (review M6 H-3).
         if !self.diff_has_room_for_base(self.window.buffer()) {
-            return;
+            return None;
         }
         let current = self.window_id();
         // The base is a copy of a version of the file, so it shares the file's place on the
@@ -1265,7 +1266,7 @@ impl Editor {
         }
         if !self.split_window_at(Direction::Row, None, None, Some(false)) {
             self.remove_buffer(base, Removal::Wipe, true);
-            return;
+            return None;
         }
         self.show_buffer(base, Leave::Hide, ReturnColumn::LineStart);
         self.ex_diffthis();
@@ -1273,6 +1274,7 @@ impl Editor {
             self.ex_diffthis();
         }
         self.layout();
+        Some(base)
     }
 }
 
